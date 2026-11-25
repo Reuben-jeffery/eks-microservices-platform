@@ -1,0 +1,14 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
+.terraform.lock.hcl.bak
+# Secrets / creds
+.env
+*.pem
+.aws/
+# Python
+__pycache__/
+.venv/
