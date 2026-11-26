@@ -1,0 +1,10 @@
+# Keep the build context small and free of secrets/junk.
+**/__pycache__
+**/*.pyc
+.pytest_cache/
+.venv/
+.env
+.env.*
+*.md
+Dockerfile
+.dockerignore

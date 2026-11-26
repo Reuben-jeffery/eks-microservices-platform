@@ -371,3 +371,87 @@ Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ tra
 - Verified: both stacks re-initialized against their existing state with no migration. The `bootstrap` plan and the `envs/dev` VPC plan both return no changes.
 
 **Still public by design:** the commit author email, the AWS resource IDs in this log (not reachable from outside the account), and the `Jeff-admin` IAM user name.
+
+## 2026-11-26 — `orders-svc`: FastAPI service + local Docker Compose stack
+
+**What:** The first microservice, `services/orders-svc`: Python **3.12**, FastAPI, SQLAlchemy **2.0 async** (asyncpg) on Postgres, and a Redis read cache. All config comes from env vars.
+
+**Endpoints:**
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /orders` | Pydantic validation: `customer_id`; 1–50 items with `sku`, `quantity` 1–1000 and `unit_price` > 0 (2 dp); ISO currency; unknown fields such as `status` are rejected. Server computes `total`, stores `status=PENDING`, returns **201** |
+| `GET /orders/{id}` | Cache-aside Redis read, key `orders:v1:<id>`, **60 s TTL**, `X-Cache: HIT/MISS`. **404** if unknown, **422** if not a UUID. **Falls back to Postgres if Redis is down** |
+| `GET /healthz` | Liveness: process only, so an outage in a dependency never triggers a restart |
+| `GET /readyz` | `SELECT 1` + Redis `PING`, each with a timeout. **503** with per-check detail |
+
+**Config:**
+- Required: `DATABASE_URL`, `REDIS_URL`. The service fails at startup if either is missing.
+- Optional: `CACHE_TTL_SECONDS` (60), `READINESS_TIMEOUT_SECONDS` (2), `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` (5/5), `LOG_LEVEL`.
+- Runs as an app factory with `uvicorn --factory app.main:create_app`.
+
+**Tests:** 21 pytest tests (SQLite/aiosqlite + fakeredis, so no services needed), run in the Dockerfile `test` stage on **Python 3.12.16**: **21 passed**, with warnings treated as errors. They cover:
+- create + computed total, plus 9 invalid-payload cases
+- cache MISS → HIT with TTL ≤ 60, 404, 422
+- Redis-down fallback, `/healthz`
+- `/readyz` ok / Redis down / DB down
+- env config and fail-fast
+
+**Dependencies:** pinned with `uv pip compile --python-version 3.12` in `requirements.txt` (runtime) and `requirements-dev.txt` (tests only). Starlette 1.10 deprecates `httpx` for `TestClient`, so the tests use **`httpx2`**.
+
+**Image** (`services/orders-svc/Dockerfile`), multi-stage `builder → test → venv → runtime`:
+- Base `python:3.12-slim`, with a virtualenv holding only runtime dependencies. No pytest, fakeredis, aiosqlite or httpx2, and **no pip** (uninstalled in the `venv` stage).
+- Runs as non-root **UID/GID 10001**.
+- `HEALTHCHECK` calls `/healthz` via the stdlib (slim has no curl).
+- **Image size: 208 MB** (base 119 MB + venv 91 MB; it was 219 MB before pip was removed).
+
+**`docker-compose.yml`** (repo root) runs `orders-svc` + `postgres:16` + `redis:7`:
+- Credentials come from git-ignored **`.env`** (random 48-hex passwords, mode 600). **`.env.example`** is committed.
+- Postgres and Redis publish **no host ports**. The app binds to `127.0.0.1:8000` only.
+- The app starts only after Postgres (`pg_isready`) and Redis (`redis-cli ping`) are healthy.
+- The app container is `read_only` with a tmpfs `/tmp`, `cap_drop: ALL` and `no-new-privileges`.
+- Redis uses `requirepass`, with `REDISCLI_AUTH` so the health check can authenticate.
+
+**Verified with `docker compose up` + curl** (real Postgres/Redis):
+
+| # | Request | Result |
+|---|---|---|
+| 1 | `GET /healthz` | 200 `{"status":"ok"}` |
+| 2 | `GET /readyz` | 200, database ok, redis ok |
+| 3 | `POST /orders` (2 items) | **201**, `total "30.00"`, `status PENDING` |
+| 4 | `POST /orders` with empty items | 422 `too_short` |
+| 5 | `POST /orders` with negative price + `status` | 422 `greater_than` + `extra_forbidden` |
+| 6 | `GET /orders/{id}` | 200, **X-Cache: MISS** |
+| 7 | `GET /orders/{id}` again | 200, **X-Cache: HIT** |
+| 8 | Redis `TTL orders:v1:<id>` | **60 s** |
+| 9 | Postgres row | `PENDING`, total 30.00 |
+| 10 | Unknown ID | 404 |
+| 11 | Non-UUID ID | 422 |
+| 12 | Redis stopped | `/readyz` **503** (redis error), `/healthz` 200, `GET` falls back to Postgres: 200 MISS |
+| 13 | Redis back | `/readyz` 200 |
+| 14 | Postgres stopped | `/readyz` **503** (database error), `/healthz` 200 |
+| 15 | Postgres back | `/readyz` 200, the pool reconnected |
+
+The app container had **0 restarts** throughout. It runs as `uid=10001(app)`, and writing to `/app` fails with `Read-only file system`.
+
+**Fix found during testing:** the Redis client timeouts (2 s) matched the readiness budget (2 s). They're now `min(1 s, readiness/2)`, so during a Redis outage `/readyz` answers in about 1.0 s and cache-miss reads in about 2.0 s.
+
+**Known, harmless log noise:** when the Redis *hostname* stops resolving (its container is stopped), asyncio may log `Future exception was never retrieved … gaierror`. A timed-out connect inside redis-py leaves its `getaddrinfo` lookup running. Responses are unaffected, so this is documented rather than suppressed.
+
+**Tooling installed** (each checksum-verified, in `~/.docker/cli-plugins` or `~/.local/bin`):
+
+| Tool | Version | Note |
+|---|---|---|
+| Docker Compose plugin | v5.8.0 | |
+| gitleaks | 8.30.1 | |
+| gh | 2.106.0 | |
+| buildx | v0.39.1 | Installed after the first builds, which used the legacy builder (`DOCKER_BUILDKIT=0`). `docker compose build` then built the same 208 MB image with BuildKit, and the stack passed the smoke test again |
+
+**Secrets:**
+- `.env` is git-ignored. `gitleaks dir` findings are only in ignored files: `.env` and examples in third-party Terraform modules.
+- The staged changes were checked with `gitleaks git --staged --pre-commit` before committing.
+
+**Next:**
+- Alembic migrations (the schema currently uses `create_all`).
+- An outbox/event to `payments-svc` when an order is created.
+- Kubernetes manifests (probes map to `/healthz` and `/readyz`).

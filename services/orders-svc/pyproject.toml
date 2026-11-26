@@ -1,0 +1,16 @@
+[project]
+name = "orders-svc"
+version = "0.1.0"
+description = "Order intake API: FastAPI + async SQLAlchemy (Postgres) + Redis cache"
+requires-python = ">=3.12,<3.13"
+# Dependencies are pinned in requirements.txt / requirements-dev.txt
+# (compiled from requirements*.in with `uv pip compile --python-version 3.12`).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "error",
+    # SQLite has no native DECIMAL; harmless in the SQLite-backed unit tests.
+    "ignore:Dialect sqlite\\+aiosqlite does \\*not\\* support Decimal objects natively:sqlalchemy.exc.SAWarning",
+]

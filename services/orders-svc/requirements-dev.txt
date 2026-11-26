@@ -1,0 +1,46 @@
+aiosqlite==0.22.1
+    # via -r requirements-dev.in
+anyio==4.16.0
+    # via
+    #   -c requirements.txt
+    #   httpx2
+fakeredis==2.41.0
+    # via -r requirements-dev.in
+h11==0.16.0
+    # via
+    #   -c requirements.txt
+    #   httpcore2
+httpcore2==2.16.2
+    # via httpx2
+httpx2==2.16.2
+    # via -r requirements-dev.in
+idna==3.20
+    # via
+    #   -c requirements.txt
+    #   anyio
+    #   httpx2
+iniconfig==2.3.1
+    # via pytest
+packaging==26.4
+    # via pytest
+pluggy==1.7.0
+    # via pytest
+pygments==2.21.0
+    # via pytest
+pytest==9.2.0
+    # via -r requirements-dev.in
+redis==8.2.0
+    # via
+    #   -c requirements.txt
+    #   fakeredis
+sortedcontainers==2.4.0
+    # via fakeredis
+truststore==0.10.5
+    # via
+    #   httpcore2
+    #   httpx2
+typing-extensions==4.16.0
+    # via
+    #   -c requirements.txt
+    #   anyio
+    #   httpx2
