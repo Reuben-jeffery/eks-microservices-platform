@@ -5,7 +5,7 @@
 #   curl http://127.0.0.1:8001/readyz   # payments-svc
 #
 # Event flow:
-#   orders-svc --OrderCreated--> orders-bus --> payments-q --> payments-svc
+#   orders-svc --(outbox_events, same tx as the order; relay)--OrderCreated--> orders-bus --> payments-q --> payments-svc
 #   payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --> notify-q, orders-status-q --> orders-svc
 name: eks-platform-local
 
@@ -44,12 +44,29 @@ services:
     ports:
       - "127.0.0.1:8000:8000" # localhost only
     depends_on:
-      postgres:
-        condition: service_healthy
+      orders-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       localstack:
         condition: service_healthy
+
+  # One-shot: apply orders-svc's Alembic migrations (incl. the outbox table and
+  # backfill) before the app starts. Same image; the K8s equivalent is a Job.
+  orders-migrate:
+    image: orders-svc:local
+    pull_policy: never # built by the orders-svc service above
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?set in .env}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:?set in .env}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   payments-svc:
     <<: *app-hardening

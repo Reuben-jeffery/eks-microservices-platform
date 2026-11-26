@@ -535,7 +535,85 @@ Both use moto with real rule → SQS delivery. Two problems surfaced along the w
 - **Errors:** 0 ERROR lines from the running app containers. Errors seen earlier (503, connection refused, `QueueDoesNotExist`) all came from a LocalStack restart during setup. The consumers retried with backoff and never crashed.
 
 **Notes / next:**
-- **Transactional outbox:** publishing happens after the commit but isn't atomic with it. The 2 orders created before this change are still `PENDING` because they were never published, which is exactly the gap an outbox (plus a relay) would close.
+- **Transactional outbox:** publishing happens after the commit but isn't atomic with it. The 2 orders created before this change are still `PENDING` because they were never published. **Done in the next entry: both are now `PAID`.**
 - `notify-svc` should consume `notify-q`.
 - Re-resolve the queue URL on `QueueDoesNotExist`. LocalStack keeps no state, so a restart re-creates the queues; with stable path URLs, the consumers recover through their retries.
 - Kubernetes: run the consumers with SQS-based KEDA scaling, and map IAM via Pod Identity.
+
+## 2026-11-26 — Transactional outbox in `orders-svc` (Alembic, relay, backfill)
+
+**What:** `OrderCreated` is no longer sent to EventBridge on the request path. The order and its event are written atomically, and a relay publishes the event.
+
+**Schema, now owned by Alembic** (`services/orders-svc/migrations/`):
+
+| Revision | Change |
+|---|---|
+| `0001` | Baseline `orders`. A no-op on the existing database, which adopted the table `create_all` had made |
+| `0002` | `outbox_events(id uuid PK, aggregate_id uuid, event_type varchar(64), payload jsonb, created_at timestamptz default now(), published_at timestamptz NULL)` + index on `aggregate_id` + **partial index** `ix_outbox_events_unpublished (created_at) WHERE published_at IS NULL` |
+| `0003` | **Backfill:** an `OrderCreated` row for every `PENDING` order without one. Re-publishing an order that's mid-payment is safe, because both consumers are idempotent |
+
+- `env.py` is async (asyncpg), reads `DATABASE_URL` from the environment and takes a **Postgres advisory lock**, so concurrent `alembic upgrade` runs are serialized.
+- **Compose:** a new **`orders-migrate`** one-shot (same image, `alembic upgrade head`) runs before `orders-svc`, which waits for `service_completed_successfully`. The Kubernetes equivalent is a Job or initContainer.
+- The app no longer runs `create_all`. `DB_AUTO_CREATE_SCHEMA` exists for the SQLite-based tests only.
+- On re-runs at head, the migrator applies nothing and exits 0.
+
+**Write path:** `POST /orders` assigns the order ID up front and adds the `Order` + `OutboxEvent(OrderCreated, payload {order_id, customer_id, total, currency})` → **one `COMMIT`**. EventBridge is never called.
+
+**Relay** (`app/outbox.py`, a background task):
+- **Each tick (1 s):**
+  1. `SELECT … WHERE published_at IS NULL ORDER BY created_at LIMIT 10 FOR UPDATE SKIP LOCKED`.
+  2. One `PutEvents` call with up to 10 entries.
+  3. Set `published_at` for the entries EventBridge **accepted**; rejected entries wait for the next tick.
+  4. `COMMIT`.
+- **Draining:** a full batch triggers the next poll immediately.
+- **On failure:** the transaction rolls back, the rows stay unpublished, and the relay logs a WARNING and backs off 1 → 2 → 4 → … up to 10 s.
+- **Delivery is at-least-once.** A crash between `PutEvents` and `COMMIT`, or a client retry of a hung call, re-sends events; `payments-svc` (idempotent by `order_id`) and the conditional status update absorb them.
+- **EventBridge client timeout:** the client now has its own **5 s read timeout**. It used to share SQS's 15 s long-poll timeout, which kept the relay's transaction and row locks open while EventBridge hung.
+
+**Tests: 37 passed** (Python 3.12.16). The 8 new ones in `tests/test_outbox.py`:
+
+| Test | Checks |
+|---|---|
+| POST writes order + outbox row, no EventBridge call | |
+| Relay publishes + marks the row | Second poll sends nothing |
+| 12 orders → batches of 10, then 2, then 0 | Each order published exactly once |
+| **Publish failure keeps the row unpublished and retries** | EventBridge raises twice: still 201, row unpublished; once it's back, published exactly once |
+| Partially rejected batch | Only accepted rows are marked |
+| **Crash before commit leaves no order and no event** | `AsyncSession.commit` raises, giving 0 orders and 0 outbox rows; the relay sends nothing |
+| Failure building the event rolls back the order | No order without its event |
+| End-to-end | Relay → `PaymentSucceeded` → consumer → `PAID` |
+
+**Verified on the running stack:**
+
+1. **Migration + backfill:**
+   - `orders-migrate`: `0001 → 0002 → 0003`, printing `backfilled 2 OrderCreated outbox row(s) for PENDING orders`; `alembic_version = 0003`.
+   - **The 2 old `PENDING` orders** (`f93e1aec…` cust-123 $30.00, `20b6444c…` cust-buildkit $6.00):
+     - Backfilled at 18:49:50.
+     - Published in one batch at 18:49:52.828 (the relay's first poll).
+     - Payments `SUCCEEDED`, then **`PENDING → PAID`** at 18:49:54.9 and 18:49:56.9.
+2. **`docker compose stop localstack`** (as requested):
+   - 3 orders POSTed during the outage: **201 in 9–19 ms**, with 3 outbox rows unpublished. The relay logged `EndpointConnectionError … rows stay unpublished` with backoff.
+   - `/readyz` was 200 for orders-svc (it doesn't need EventBridge to take orders) and 503 for payments-svc.
+   - On restart, the relay published all 3 at 18:51:17, **but they never arrived.**
+   - **Root cause:**
+     - LocalStack keeps no state, so `stop` deletes the bus, rules and queues. Its init hook took until 18:51:19 to re-create `orders-bus` and until 18:52:09 to re-create the rules.
+     - **LocalStack 4.14.0 accepts `PutEvents` to a bus that doesn't exist**: it returns an `EventId` with `FailedEntryCount: 0` and drops the event. Real EventBridge rejects the entry instead.
+     - So this was really "AWS resources deleted", not an outage.
+   - **Recovery with no code change:** an outbox **replay** (`UPDATE outbox_events SET published_at = NULL WHERE aggregate_id IN (…)`). Republished in one batch at 18:54:52, giving 2 `PAID` and 1 `FAILED` (a simulated decline).
+3. **`docker compose pause localstack`** (an outage that keeps state, like a real EventBridge outage):
+   - 3 orders POSTed: **201 in about 11 ms**, outbox rows unpublished for 25 s.
+   - On unpause, all 3 were published at 18:55:47 and all **`PAID`**, with no manual steps.
+   - **At-least-once in action:** each `OrderCreated` arrived twice (likely the hung `PutEvents` plus botocore's retry). `payments-svc` logged "already processed … duplicate delivery" ×3, so there was still one charge per order.
+   - One order's status update landed 30 s late: a receive that started before the pause lost its response, so the message waited out the 30 s visibility timeout.
+4. **After rebuilding with the 5 s EventBridge timeout:** a new order went to `PAID`.
+
+**End state:**
+- Orders: **28 `PAID`, 4 `FAILED`, 0 `PENDING`**. Outbox: **0 unpublished**.
+- Payments: 28 `SUCCEEDED` + 4 `FAILED`, all `event_published`.
+- **All 3 DLQs empty.**
+- The only ERROR lines are `payments-svc` consumer poll failures during the two deliberate LocalStack outages; it recovered each time.
+
+**Notes / next:**
+- **LocalStack restart risk:** stopping it loses all AWS resources. To simulate an outage, use `docker compose pause`. After a LocalStack restart, replay any outbox rows published during the init window (between the restart and `/_localstack/init/ready` reporting completed).
+- **Outbox housekeeping:** purge or partition old published rows. The partial index keeps the relay's scan cheap regardless.
+- **Relay metrics:** unpublished count and oldest-unpublished age are good alerting signals.

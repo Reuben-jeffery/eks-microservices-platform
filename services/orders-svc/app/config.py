@@ -27,6 +27,16 @@ class Settings(BaseSettings):
     poll_wait_seconds: int = Field(default=10, ge=0, le=20)
     poll_max_messages: int = Field(default=10, ge=1, le=10)
     visibility_timeout_seconds: int = Field(default=30, ge=0)
+
+    # Transactional outbox relay
+    outbox_relay_enabled: bool = True
+    outbox_batch_size: int = Field(default=10, ge=1, le=10)  # PutEvents accepts at most 10 entries
+    outbox_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    outbox_max_backoff_seconds: float = Field(default=10.0, gt=0)
+
+    # Schema is owned by Alembic (`alembic upgrade head`, run by the
+    # orders-migrate one-shot). Only tests / throwaway DBs set this.
+    db_auto_create_schema: bool = False
     readiness_timeout_seconds: float = Field(default=2.0, gt=0)
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=5, ge=0)

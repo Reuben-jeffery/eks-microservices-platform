@@ -22,6 +22,8 @@ COPY requirements-dev.txt .
 RUN pip install -r requirements-dev.txt
 COPY pyproject.toml .
 COPY app ./app
+COPY alembic.ini ./
+COPY migrations ./migrations
 COPY tests ./tests
 RUN python -m pytest
 
@@ -48,6 +50,10 @@ RUN groupadd --system --gid 10001 app \
 COPY --from=venv /opt/venv /opt/venv
 WORKDIR /app
 COPY --chown=root:root app ./app
+# Migrations ship in the same image; run them as a one-shot before the app
+# (compose: orders-migrate, K8s: a Job/initContainer): `alembic upgrade head`.
+COPY --chown=root:root alembic.ini ./
+COPY --chown=root:root migrations ./migrations
 
 USER 10001:10001
 EXPOSE 8000

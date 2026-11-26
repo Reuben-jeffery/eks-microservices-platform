@@ -16,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import __version__
 from app.config import Settings, get_settings
 from app.db import create_schema, make_engine, make_session_factory
-from app.events import AwsClients, OrderStatusConsumer, cache_key, make_aws_clients, publish_order_created
+from app.events import AwsClients, OrderStatusConsumer, cache_key, make_aws_clients
 from app.models import Order, OrderStatus
+from app.outbox import OutboxRelay, order_created_event
 from app.schemas import OrderCreate, OrderRead
 
 logger = logging.getLogger("orders-svc")
@@ -58,7 +59,8 @@ def create_app(
         cfg = settings or get_settings()
         logging.basicConfig(level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
         engine = make_engine(cfg)
-        await create_schema(engine)
+        if cfg.db_auto_create_schema:  # tests only; Alembic owns the real schema
+            await create_schema(engine)
         app.state.settings = cfg
         app.state.engine = engine
         app.state.sessions = make_session_factory(engine)
@@ -70,19 +72,25 @@ def create_app(
         app.state.consumer = OrderStatusConsumer(
             sqs=aws.sqs, queue_url=status_q, sessions=app.state.sessions, redis=app.state.redis, settings=cfg
         )
+        app.state.relay = OutboxRelay(events=aws.events, sessions=app.state.sessions, settings=cfg)
+
         stop = asyncio.Event()
-        task = (
-            asyncio.create_task(app.state.consumer.run(stop), name="orders-status-consumer")
-            if cfg.consumer_enabled
-            else None
+        tasks: list[asyncio.Task] = []
+        if cfg.consumer_enabled:
+            tasks.append(asyncio.create_task(app.state.consumer.run(stop), name="orders-status-consumer"))
+        if cfg.outbox_relay_enabled:
+            tasks.append(asyncio.create_task(app.state.relay.run(stop), name="outbox-relay"))
+        logger.info(
+            "orders-svc %s started (status consumer %s, outbox relay %s)", __version__,
+            "on" if cfg.consumer_enabled else "off", "on" if cfg.outbox_relay_enabled else "off",
         )
-        logger.info("orders-svc %s started (status consumer %s)", __version__, "on" if task else "off")
         try:
             yield
         finally:
             stop.set()
-            if task:
+            for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await app.state.redis.aclose()
@@ -133,30 +141,26 @@ def create_app(
     # ---------------------------------------------------------------- orders
 
     @app.post("/orders", response_model=OrderRead, status_code=status.HTTP_201_CREATED, tags=["orders"])
-    async def create_order(
-        payload: OrderCreate, request: Request, session: AsyncSession = Depends(get_session)
-    ) -> Order:
+    async def create_order(payload: OrderCreate, session: AsyncSession = Depends(get_session)) -> Order:
         total = sum((item.unit_price * item.quantity for item in payload.items), Decimal("0"))
         order = Order(
+            id=uuid.uuid4(),  # assigned up front so the outbox payload can reference it
             customer_id=payload.customer_id,
             items=[item.model_dump(mode="json") for item in payload.items],
             total=total.quantize(Decimal("0.01")),
             currency=payload.currency,
             status=OrderStatus.PENDING,
         )
-        session.add(order)
+        # Order + OrderCreated outbox row in ONE transaction: both commit or
+        # neither does. EventBridge is never called on the request path; the
+        # outbox relay publishes the row asynchronously.
+        outbox_row = order_created_event(order)
+        session.add_all([order, outbox_row])
         await session.commit()
         await session.refresh(order)
-        logger.info("order created id=%s customer=%s total=%s", order.id, order.customer_id, order.total)
-
-        # Publish after the commit: consumers only ever see orders that exist.
-        # If EventBridge is unreachable the order is still saved (201) and the
-        # failure is logged; a transactional outbox would make this guaranteed.
-        try:
-            event_id = await publish_order_created(request.app.state.aws.events, request.app.state.settings, order)
-            logger.info("published OrderCreated for order %s (event %s)", order.id, event_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("failed to publish OrderCreated for order %s: %r", order.id, exc)
+        logger.info(
+            "order created id=%s customer=%s total=%s (outbox %s)", order.id, order.customer_id, order.total, outbox_row.id
+        )
         return order
 
     @app.get("/orders/{order_id}", response_model=OrderRead, tags=["orders"])

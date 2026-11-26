@@ -1,4 +1,4 @@
-"""EventBridge publishing and the orders-status-q consumer."""
+"""AWS clients and the orders-status-q consumer (publishing lives in app.outbox)."""
 
 import asyncio
 import json
@@ -30,40 +30,30 @@ class AwsClients:
 
 def make_aws_clients(settings: Settings) -> AwsClients:
     """boto3 is synchronous: every call goes through asyncio.to_thread."""
-    cfg = Config(
-        region_name=settings.aws_region,
-        retries={"mode": "standard", "max_attempts": 3},
-        connect_timeout=2,
-        read_timeout=settings.poll_wait_seconds + 5,  # must exceed the long-poll wait
+
+    def cfg(read_timeout: float) -> Config:
+        return Config(
+            region_name=settings.aws_region,
+            retries={"mode": "standard", "max_attempts": 3},
+            connect_timeout=2,
+            read_timeout=read_timeout,
+        )
+
+    endpoint = settings.aws_endpoint_url
+    return AwsClients(
+        # SQS long-polls, so its read timeout must exceed the wait.
+        sqs=boto3.client("sqs", endpoint_url=endpoint, config=cfg(settings.poll_wait_seconds + 5)),
+        # PutEvents is a short call made while the relay holds outbox row locks:
+        # fail fast so a hung EventBridge doesn't keep the transaction open.
+        events=boto3.client("events", endpoint_url=endpoint, config=cfg(5)),
     )
-    kwargs = {"endpoint_url": settings.aws_endpoint_url, "config": cfg}
-    return AwsClients(sqs=boto3.client("sqs", **kwargs), events=boto3.client("events", **kwargs))
 
 
 def cache_key(order_id: uuid.UUID) -> str:
     return f"orders:v1:{order_id}"
 
 
-async def publish_order_created(events: Any, settings: Settings, order: Order) -> str:
-    detail = {
-        "order_id": str(order.id),
-        "customer_id": order.customer_id,
-        "total": str(order.total),
-        "currency": order.currency,
-    }
-    resp = await asyncio.to_thread(
-        events.put_events,
-        Entries=[{
-            "EventBusName": settings.event_bus_name,
-            "Source": settings.event_source,
-            "DetailType": "OrderCreated",
-            "Detail": json.dumps(detail),
-        }],
-    )
-    entry = resp["Entries"][0]
-    if resp.get("FailedEntryCount", 0) or "EventId" not in entry:
-        raise RuntimeError(f"EventBridge rejected OrderCreated: {entry.get('ErrorCode')} {entry.get('ErrorMessage')}")
-    return entry["EventId"]
+# Publishing goes through the transactional outbox (app.outbox), never directly.
 
 
 class PoisonMessage(Exception):

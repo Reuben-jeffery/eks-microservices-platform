@@ -48,7 +48,9 @@ jmespath==1.1.0
 jsonpath-ng==1.16.0
     # via moto
 markupsafe==3.0.4
-    # via werkzeug
+    # via
+    #   -c requirements.txt
+    #   werkzeug
 moto==5.2.6
     # via -r requirements-dev.in
 packaging==26.4

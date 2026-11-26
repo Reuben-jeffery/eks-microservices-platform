@@ -68,8 +68,10 @@ def settings() -> Settings:
         readiness_timeout_seconds=1,
         aws_endpoint_url=None,
         consumer_enabled=False,  # tests drive poll_once() directly
+        outbox_relay_enabled=False,  # ...and relay.poll_once()
         poll_wait_seconds=0,
         visibility_timeout_seconds=0,
+        db_auto_create_schema=True,  # SQLite in tests; Alembic owns the real schema
     )
 
 
@@ -87,7 +89,26 @@ def client(aws: Aws, settings: Settings, fake_redis: FakeAsyncRedis) -> Iterator
 
 @pytest.fixture
 def poll(client: TestClient):
+    """One orders-status-q consumer iteration."""
     return lambda: client.portal.call(client.app.state.consumer.poll_once)
+
+
+@pytest.fixture
+def relay(client: TestClient):
+    """One outbox relay iteration (publish up to one batch)."""
+    return lambda: client.portal.call(client.app.state.relay.poll_once)
+
+
+@pytest.fixture
+def db_count(client: TestClient):
+    """Count rows straight from the database: db_count(Model, *where)."""
+    from sqlalchemy import func, select
+
+    async def _count(model, *where) -> int:
+        async with client.app.state.sessions() as s:
+            return await s.scalar(select(func.count()).select_from(model).where(*where))
+
+    return lambda model, *where: client.portal.call(_count, model, *where)
 
 
 @pytest.fixture

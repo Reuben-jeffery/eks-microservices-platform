@@ -2,34 +2,9 @@ import uuid
 
 import pytest
 
-import app.main as main_mod
 from app.events import cache_key
 
-
-# ------------------------------------------------------------------ publishing
-
-
-def test_create_order_publishes_order_created(client, aws, order_payload) -> None:
-    order = client.post("/orders", json=order_payload).json()
-
-    (event,) = aws.published()
-    assert event["source"] == "orders-svc"
-    assert event["detail-type"] == "OrderCreated"
-    assert event["detail"] == {"order_id": order["id"], "customer_id": "cust-123", "total": "30.00", "currency": "USD"}
-
-
-def test_order_is_saved_even_if_publish_fails(client, aws, order_payload, monkeypatch) -> None:
-    async def eventbridge_down(*_a, **_kw):
-        raise RuntimeError("EventBridge unavailable")
-
-    monkeypatch.setattr(main_mod, "publish_order_created", eventbridge_down)
-
-    resp = client.post("/orders", json=order_payload)
-
-    assert resp.status_code == 201
-    assert client.get(f"/orders/{resp.json()['id']}").json()["status"] == "PENDING"
-    assert aws.published() == []
-
+# Publishing (outbox + relay) is covered in test_outbox.py.
 
 # ------------------------------------------------------------------ consuming
 

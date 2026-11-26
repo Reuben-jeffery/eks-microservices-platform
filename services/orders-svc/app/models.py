@@ -3,7 +3,8 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, DateTime, Enum, Numeric, String, Uuid, func
+from sqlalchemy import JSON, DateTime, Enum, Index, Numeric, String, Uuid, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -30,3 +31,27 @@ class Order(Base):
         default=OrderStatus.PENDING,
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class OutboxEvent(Base):
+    """Transactional outbox: written in the same transaction as the business
+    change, published to EventBridge later by the relay (app.outbox)."""
+
+    __tablename__ = "outbox_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    aggregate_id: Mapped[uuid.UUID] = mapped_column(Uuid, index=True)  # the order id
+    event_type: Mapped[str] = mapped_column(String(64))  # EventBridge DetailType, e.g. OrderCreated
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"))  # EventBridge Detail
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        # The relay only ever scans unpublished rows, oldest first.
+        Index(
+            "ix_outbox_events_unpublished",
+            "created_at",
+            postgresql_where=text("published_at IS NULL"),
+            sqlite_where=text("published_at IS NULL"),
+        ),
+    )
