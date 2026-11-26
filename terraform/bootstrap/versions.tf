@@ -8,8 +8,17 @@ terraform {
     }
   }
 
-  # Intentionally no backend block: this stack creates the remote-state bucket,
-  # so its own state lives locally (terraform.tfstate, git-ignored).
+  # This stack creates the state bucket, so it started with local state and was
+  # then migrated into that same bucket (terraform init -migrate-state).
+  # If the bucket is ever lost, remove this block, re-apply with local state,
+  # and migrate again.
+  backend "s3" {
+    bucket       = "eks-platform-tfstate-<ACCOUNT_ID>"
+    key          = "bootstrap/terraform.tfstate"
+    region       = "us-east-1"
+    use_lockfile = true
+    encrypt      = true
+  }
 }
 
 provider "aws" {

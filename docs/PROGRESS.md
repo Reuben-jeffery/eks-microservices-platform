@@ -67,6 +67,37 @@ The account ID comes from `data.aws_caller_identity` rather than being hard-code
 **`terraform/envs/dev/backend.tf`:** S3 backend using that bucket, key `dev/terraform.tfstate`, region `us-east-1`, `use_lockfile = true` (S3 lock file, no DynamoDB table), `encrypt = true`. `terraform init` in `envs/dev` configured the backend successfully. No state has been written yet.
 
 **Notes:**
-- The bootstrap state (`terraform/bootstrap/terraform.tfstate`) exists **only on this machine** and is git-ignored. If it's lost, recover by running `terraform import` against the existing bucket.
+- The bootstrap state started out local (`terraform/bootstrap/terraform.tfstate`, git-ignored). It was migrated into the bucket later the same day; see the next entry.
 - `.gitignore` now also excludes saved plan files (`tfplan`, `*.tfplan`).
 - To actually delete the bucket you must first remove `prevent_destroy`, then empty every object version.
+
+## 2026-11-26 — Bootstrap state migrated into S3
+
+**What:** Moved the `terraform/bootstrap` state from a local file into the bucket it manages, so it's versioned, encrypted and not tied to one machine.
+
+**How:**
+
+1. Backed up the local state and recorded what it tracked (serial 5, 4 resources plus the caller-identity data source).
+2. Added an S3 backend to `terraform/bootstrap/versions.tf`: bucket `eks-platform-tfstate-<ACCOUNT_ID>`, key `bootstrap/terraform.tfstate`, region `us-east-1`, `use_lockfile = true`, `encrypt = true`.
+3. Ran `terraform init -migrate-state -force-copy`.
+
+**Verified before deleting anything local:**
+
+- `s3://eks-platform-tfstate-<ACCOUNT_ID>/bootstrap/terraform.tfstate` exists: 6,472 bytes, SSE `AES256`, versioned. No stale lock file was left.
+- `.terraform/terraform.tfstate` shows backend `s3` with the expected bucket and key, and `terraform state list` shows the same 5 entries.
+- Apart from `lineage` and `serial`, the S3 state is identical to the original local state. Terraform wrote it as a new state history (serial 1, new lineage); resources and attributes are unchanged.
+- `terraform plan -detailed-exitcode` returned 0 (no changes).
+
+**Cleanup:** Deleted the local `terraform.tfstate` (emptied by the migration) and `terraform.tfstate.backup`. `plan` and `output` still work from S3 alone.
+
+**State layout in the bucket now:**
+
+| Key | Stack |
+|---|---|
+| `bootstrap/terraform.tfstate` | `terraform/bootstrap` (the bucket itself) |
+| `dev/terraform.tfstate` | `terraform/envs/dev` (backend configured; nothing written until the first apply) |
+
+**Notes:**
+
+- The bootstrap stack now depends on the bucket it manages. If the bucket is ever lost: remove the `backend "s3"` block, recreate the bucket with local state, then migrate again.
+- To roll back a bad state write, restore an earlier object version in S3 (versioning is on).
