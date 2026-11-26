@@ -234,3 +234,70 @@ Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ tra
 - To stop the spend, destroy the EKS module (`terraform destroy -target=module.eks`) and/or set `enable_nat = false`.
 - The `modules/eks` default instance type is still `t3.medium`, which this account can't launch. `envs/dev` overrides it.
 - The public endpoint only allows the current admin IP. If that IP changes, update `terraform.tfvars` and apply.
+
+## 2026-11-26 — Karpenter autoscaling (`envs/dev/karpenter.tf`)
+
+**What:** Karpenter **1.15.3** (the line that supports Kubernetes 1.37, per karpenter.sh's compatibility table) on `eks-platform-dev`, using **EKS Pod Identity** (no IRSA).
+
+**AWS side:** `terraform-aws-modules/eks/aws//modules/karpenter`, with the same `~> 21.0` constraint as the EKS module (both resolve to **21.30.2**).
+
+| Piece | Details |
+|---|---|
+| Controller IAM role | `KarpenterController-…`, bound to `kube-system/karpenter` via `aws_eks_pod_identity_association` |
+| Controller policy | **Inline** (`enable_inline_policy = true`); see the fix below |
+| Node IAM role | `Karpenter-eks-platform-dev-…` with AmazonEKSWorkerNodePolicy, AmazonEKS_CNI_Policy, AmazonEC2ContainerRegistryPullOnly and **AmazonSSMManagedInstanceCore**, plus an EKS access entry (type `EC2_LINUX`) |
+| Interruption handling | SQS `Karpenter-eks-platform-dev` (SSE, 5-minute retention). EventBridge rules for spot interruption, rebalance, instance state change, AWS Health and capacity-reservation interruption |
+
+**Controller:**
+- `helm_release` from `oci://public.ecr.aws/karpenter/karpenter` 1.15.3 in `kube-system`.
+- Values: `nodeSelector: role=system`, `settings.clusterName`, `settings.interruptionQueue`, `serviceAccount.name=karpenter`.
+- 2 replicas, one on each system node.
+
+**What it launches** (`alekc/kubectl` `kubectl_manifest`, which can plan custom resources before their definitions are installed):
+
+- **EC2NodeClass `default`:**
+  - `amiSelectorTerms: alias al2023@latest`
+  - Subnets and security groups found by tag `karpenter.sh/discovery=eks-platform-dev`, which resolves to the 3 private subnets and the node SG `sg-0da53dd0a569acd12`
+  - Instances tagged Project/Env and `ManagedBy=karpenter`
+- **NodePool `default`:**
+  - `capacity-type In [on-demand]`
+  - `instance-type In [m7i-flex.large, c7i-flex.large]` (Free plan eligible)
+  - `limits.cpu: 8`
+  - `consolidationPolicy: WhenEmptyOrUnderutilized`, `consolidateAfter: 1m`
+
+**Providers added to `envs/dev`:** `hashicorp/helm` `~> 3.0` (3.3.0) and `alekc/kubectl` `~> 3.0` (3.0.1). Both sign in with `aws eks get-token` (the Jeff-admin profile), so no long-lived credentials are stored.
+
+**How it went:**
+1. Plan: 25 to add, all 69 existing resources no-op. Approved, with `inflate` pinned to the Karpenter pool.
+2. First apply: 20 resources created. Then **`aws_iam_policy.controller` hung at `Creating...`**. CloudTrail showed `CreatePolicy` failing with `LimitExceededException: Cannot exceed quota for PolicySize: 6144`: the generated policy is **6,194 characters**, and the provider retries that error forever. Meanwhile the chart installed and the controller crash-looped (`UnauthorizedOperation: ec2:DescribeInstanceTypes`), because its role had no policy.
+3. Fix: set `enable_inline_policy = true` (inline role policies allow 10,240 characters). Stopped the apply with SIGINT (lock released) and deleted the failed Helm release record (`sh.helm.release.v1.karpenter.v1`, status `failed`; it wasn't in state).
+4. Re-plan: 4 to add (inline policy, helm_release, EC2NodeClass, NodePool); the never-created managed policy and its attachment were dropped. Applied: **4 added, 0 changed, 0 destroyed**. Recreated the crash-looping pods so they picked up the new permissions straight away. The controller then had 2/2 `Running` and 0 errors.
+
+**Verified:**
+- EC2NodeClass `Ready=True`: subnets, security groups, AMIs and instance profile all resolved. NodePool `Ready=True`.
+- A follow-up `terraform plan -detailed-exitcode` returned 0.
+
+**Scale test** (`tests/karpenter/inflate.yaml`: `registry.k8s.io/pause:3.10`, 1 CPU request, `nodeSelector karpenter.sh/nodepool=default`):
+
+| Step | Result |
+|---|---|
+| Scale to 5 | 4 NodeClaims within **10 s**, all **c7i-flex.large on-demand** in us-east-1c. All 4 nodes `Ready` by **~38 s**. 4 pods `Running` (one per node, none on the system nodes) |
+| 5th pod | Stayed `Pending`: *"all available instance types exceed limits for nodepool"*. That's the `cpu: 8` limit (4 × 2 vCPU), working as intended |
+| Scale to 0 | Empty nodes consolidated one at a time (default 10% disruption budget). All 4 nodes and NodeClaims gone in **157 s**, and the 4 EC2 instances `terminated` |
+| Cleanup | Deleted the `inflate` deployment. Cluster is back to the 2 system nodes |
+
+**Cost:**
+- Karpenter itself is about **$0/month**:
+  - IAM, Pod Identity and EventBridge are free.
+  - SQS long-polling uses about 130k requests/month, within the 1M free tier.
+  - The controller runs on the existing system nodes.
+- Nodes are billed only while they run:
+  - c7i-flex.large ≈ $0.085/hr
+  - m7i-flex.large ≈ $0.096/hr
+  - plus a 20 GiB gp3 root disk each
+- Worst case at the `cpu: 8` cap is 4 nodes ≈ $0.39/hr. The test itself cost about $0.03.
+
+**Notes:**
+- The on-demand vCPU quota is 16: 4 for the system nodes plus at most 8 from Karpenter.
+- Karpenter preferred c7i-flex.large (cheapest) and packed everything into one AZ (us-east-1c). Add a topology spread constraint to workloads if they need to be spread across AZs.
+- The controller has no CPU/memory requests (chart default). Consider setting requests once more workloads share the system nodes.

@@ -52,3 +52,13 @@ output "configure_kubectl" {
   description = "Command to add this cluster to your kubeconfig"
   value       = "aws eks update-kubeconfig --region us-east-1 --name ${module.eks.cluster_name}"
 }
+
+output "karpenter_queue_name" {
+  description = "SQS queue Karpenter reads interruption events from"
+  value       = module.karpenter.queue_name
+}
+
+output "karpenter_node_iam_role_name" {
+  description = "IAM role assumed by nodes Karpenter launches"
+  value       = module.karpenter.node_iam_role_name
+}

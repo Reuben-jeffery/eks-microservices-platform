@@ -1,0 +1,44 @@
+# Karpenter scale test: pods that only reserve CPU.
+#   kubectl apply -f tests/karpenter/inflate.yaml
+#   kubectl scale deployment inflate --replicas 5   # Karpenter launches nodes
+#   kubectl scale deployment inflate --replicas 0   # empty nodes are consolidated away (~1m)
+#   kubectl delete -f tests/karpenter/inflate.yaml
+#
+# Pinned to the Karpenter "default" NodePool so the test never lands on the
+# managed system nodes. With 2-vCPU instance types, one 1-CPU pod fits per node,
+# so 5 replicas need 5 nodes (10 vCPU), but the NodePool limit is cpu: 8 (4 nodes):
+# expect 4 nodes and 1 Pending pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inflate
+  namespace: default
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: inflate
+  template:
+    metadata:
+      labels:
+        app: inflate
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        karpenter.sh/nodepool: default
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: inflate
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
