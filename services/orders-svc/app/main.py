@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -15,12 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import __version__
 from app.config import Settings, get_settings
 from app.db import create_schema, make_engine, make_session_factory
+from app.events import AwsClients, OrderStatusConsumer, cache_key, make_aws_clients, publish_order_created
 from app.models import Order, OrderStatus
 from app.schemas import OrderCreate, OrderRead
 
 logger = logging.getLogger("orders-svc")
 
 RedisFactory = Callable[[Settings], Redis]
+AwsFactory = Callable[[Settings], AwsClients]
+
+__all__ = ["cache_key", "create_app"]
 
 
 def default_redis_factory(settings: Settings) -> Redis:
@@ -40,13 +45,13 @@ def default_redis_factory(settings: Settings) -> Redis:
     )
 
 
-def cache_key(order_id: uuid.UUID) -> str:
-    return f"orders:v1:{order_id}"
-
-
-def create_app(settings: Settings | None = None, redis_factory: RedisFactory | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    redis_factory: RedisFactory | None = None,
+    aws_factory: AwsFactory | None = None,
+) -> FastAPI:
     """App factory. Production runs `uvicorn --factory app.main:create_app`;
-    tests pass their own settings and a fake Redis."""
+    tests pass their own settings, a fake Redis and moto-backed AWS clients."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -58,10 +63,28 @@ def create_app(settings: Settings | None = None, redis_factory: RedisFactory | N
         app.state.engine = engine
         app.state.sessions = make_session_factory(engine)
         app.state.redis = (redis_factory or default_redis_factory)(cfg)
-        logger.info("orders-svc %s started", __version__)
+
+        aws = (aws_factory or make_aws_clients)(cfg)
+        status_q = (await asyncio.to_thread(aws.sqs.get_queue_url, QueueName=cfg.orders_status_queue_name))["QueueUrl"]
+        app.state.aws = aws
+        app.state.consumer = OrderStatusConsumer(
+            sqs=aws.sqs, queue_url=status_q, sessions=app.state.sessions, redis=app.state.redis, settings=cfg
+        )
+        stop = asyncio.Event()
+        task = (
+            asyncio.create_task(app.state.consumer.run(stop), name="orders-status-consumer")
+            if cfg.consumer_enabled
+            else None
+        )
+        logger.info("orders-svc %s started (status consumer %s)", __version__, "on" if task else "off")
         try:
             yield
         finally:
+            stop.set()
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             await app.state.redis.aclose()
             await engine.dispose()
 
@@ -110,7 +133,9 @@ def create_app(settings: Settings | None = None, redis_factory: RedisFactory | N
     # ---------------------------------------------------------------- orders
 
     @app.post("/orders", response_model=OrderRead, status_code=status.HTTP_201_CREATED, tags=["orders"])
-    async def create_order(payload: OrderCreate, session: AsyncSession = Depends(get_session)) -> Order:
+    async def create_order(
+        payload: OrderCreate, request: Request, session: AsyncSession = Depends(get_session)
+    ) -> Order:
         total = sum((item.unit_price * item.quantity for item in payload.items), Decimal("0"))
         order = Order(
             customer_id=payload.customer_id,
@@ -123,6 +148,15 @@ def create_app(settings: Settings | None = None, redis_factory: RedisFactory | N
         await session.commit()
         await session.refresh(order)
         logger.info("order created id=%s customer=%s total=%s", order.id, order.customer_id, order.total)
+
+        # Publish after the commit: consumers only ever see orders that exist.
+        # If EventBridge is unreachable the order is still saved (201) and the
+        # failure is logged; a transactional outbox would make this guaranteed.
+        try:
+            event_id = await publish_order_created(request.app.state.aws.events, request.app.state.settings, order)
+            logger.info("published OrderCreated for order %s (event %s)", order.id, event_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("failed to publish OrderCreated for order %s: %r", order.id, exc)
         return order
 
     @app.get("/orders/{order_id}", response_model=OrderRead, tags=["orders"])

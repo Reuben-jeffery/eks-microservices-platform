@@ -15,6 +15,18 @@ class Settings(BaseSettings):
     redis_url: str = Field(description="Redis URL, e.g. redis://:pass@host:6379/0")
 
     cache_ttl_seconds: int = Field(default=60, ge=1)
+
+    # Events (EventBridge out, SQS in). AWS_ENDPOINT_URL points boto3 at
+    # LocalStack locally; leave it unset in real AWS.
+    aws_endpoint_url: str | None = None
+    aws_region: str = "us-east-1"
+    event_bus_name: str = "orders-bus"
+    event_source: str = "orders-svc"
+    orders_status_queue_name: str = "orders-status-q"
+    consumer_enabled: bool = True
+    poll_wait_seconds: int = Field(default=10, ge=0, le=20)
+    poll_max_messages: int = Field(default=10, ge=1, le=10)
+    visibility_timeout_seconds: int = Field(default=30, ge=0)
     readiness_timeout_seconds: float = Field(default=2.0, gt=0)
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=5, ge=0)

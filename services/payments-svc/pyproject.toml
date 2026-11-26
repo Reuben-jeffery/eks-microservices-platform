@@ -1,0 +1,14 @@
+[project]
+name = "payments-svc"
+version = "0.1.0"
+description = "Consumes OrderCreated from SQS, simulates a payment, publishes PaymentSucceeded/PaymentFailed to EventBridge"
+requires-python = ">=3.12,<3.13"
+# Dependencies are pinned in requirements.txt / requirements-dev.txt.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "error",
+    "ignore:Dialect sqlite\\+aiosqlite does \\*not\\* support Decimal objects natively:sqlalchemy.exc.SAWarning",
+]

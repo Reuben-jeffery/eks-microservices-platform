@@ -4,6 +4,24 @@ anyio==4.16.0
     # via
     #   -c requirements.txt
     #   httpx2
+boto3==1.44.12
+    # via
+    #   -c requirements.txt
+    #   moto
+botocore==1.44.12
+    # via
+    #   -c requirements.txt
+    #   boto3
+    #   moto
+    #   s3transfer
+certifi==2026.11.20
+    # via requests
+cffi==2.1.1
+    # via cryptography
+charset-normalizer==3.5.3
+    # via requests
+cryptography==50.0.2
+    # via moto
 fakeredis==2.41.0
     # via -r requirements-dev.in
 h11==0.16.0
@@ -19,20 +37,56 @@ idna==3.20
     #   -c requirements.txt
     #   anyio
     #   httpx2
+    #   requests
 iniconfig==2.3.1
     # via pytest
+jmespath==1.1.0
+    # via
+    #   -c requirements.txt
+    #   boto3
+    #   botocore
+jsonpath-ng==1.16.0
+    # via moto
+markupsafe==3.0.4
+    # via werkzeug
+moto==5.2.6
+    # via -r requirements-dev.in
 packaging==26.4
     # via pytest
 pluggy==1.7.0
     # via pytest
+pycparser==3.12
+    # via cffi
 pygments==2.21.0
     # via pytest
 pytest==9.2.0
     # via -r requirements-dev.in
+python-dateutil==2.9.0.post0
+    # via
+    #   -c requirements.txt
+    #   botocore
+pyyaml==6.0.4
+    # via
+    #   -c requirements.txt
+    #   responses
 redis==8.2.0
     # via
     #   -c requirements.txt
     #   fakeredis
+requests==2.34.2
+    # via
+    #   moto
+    #   responses
+responses==0.26.3
+    # via moto
+s3transfer==0.19.3
+    # via
+    #   -c requirements.txt
+    #   boto3
+six==1.17.0
+    # via
+    #   -c requirements.txt
+    #   python-dateutil
 sortedcontainers==2.4.0
     # via fakeredis
 truststore==0.10.5
@@ -44,3 +98,13 @@ typing-extensions==4.16.0
     #   -c requirements.txt
     #   anyio
     #   httpx2
+urllib3==2.8.0
+    # via
+    #   -c requirements.txt
+    #   botocore
+    #   requests
+    #   responses
+werkzeug==3.1.9
+    # via moto
+xmltodict==1.0.4
+    # via moto

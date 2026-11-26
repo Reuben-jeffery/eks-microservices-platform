@@ -9,6 +9,12 @@ anyio==4.16.0
     #   watchfiles
 asyncpg==0.32.0
     # via -r requirements.in
+boto3==1.44.12
+    # via -r requirements.in
+botocore==1.44.12
+    # via
+    #   boto3
+    #   s3transfer
 click==8.5.1
     # via uvicorn
 fastapi==0.165.0
@@ -21,6 +27,10 @@ httptools==0.9.0
     # via uvicorn
 idna==3.20
     # via anyio
+jmespath==1.1.0
+    # via
+    #   boto3
+    #   botocore
 opentelemetry-api==1.45.2
     # via fastapi
 pydantic==2.14.4
@@ -32,6 +42,8 @@ pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.16.3
     # via -r requirements.in
+python-dateutil==2.9.0.post0
+    # via botocore
 python-dotenv==1.2.4
     # via
     #   pydantic-settings
@@ -40,6 +52,10 @@ pyyaml==6.0.4
     # via uvicorn
 redis==8.2.0
     # via -r requirements.in
+s3transfer==0.19.3
+    # via boto3
+six==1.17.0
+    # via python-dateutil
 sqlalchemy==2.0.58
     # via -r requirements.in
 starlette==1.10.0
@@ -60,6 +76,8 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
     #   pydantic-settings
+urllib3==2.8.0
+    # via botocore
 uvicorn==0.54.0
     # via -r requirements.in
 uvloop==0.23.0

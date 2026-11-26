@@ -455,3 +455,87 @@ The app container had **0 restarts** throughout. It runs as `uid=10001(app)`, an
 - Alembic migrations (the schema currently uses `create_all`).
 - An outbox/event to `payments-svc` when an order is created.
 - Kubernetes manifests (probes map to `/healthz` and `/readyz`).
+
+## 2026-11-26 — Event-driven order flow: LocalStack (SQS + EventBridge), `payments-svc`, order status consumer
+
+**What:** Orders now get paid asynchronously. `orders-svc` publishes `OrderCreated`; the new `payments-svc` simulates the charge and publishes the result; `orders-svc` consumes the result and moves the order `PENDING → PAID | FAILED`.
+
+```
+orders-svc --OrderCreated--> orders-bus --[order-created]--> payments-q --> payments-svc
+payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --[payment-result]--> notify-q
+                                                                              \-> orders-status-q --> orders-svc
+```
+
+**LocalStack** (`localstack/localstack:4.14.0`, `SERVICES=sqs,events`):
+- **Version pin:** `latest` (2026.11.0) exits with `License activation failed ... set LOCALSTACK_AUTH_TOKEN`. 4.14.0 is the last release that runs without an account, so it's pinned. To use a newer image, put a token in `.env` (see `.env.example`) and change the tag.
+- **Init hook** `localstack/init/ready.d/01-orders-messaging.sh` (safe to re-run):
+
+  | Resource | Details |
+  |---|---|
+  | Bus | `orders-bus` |
+  | Queues | `payments-q`, `notify-q`, `orders-status-q`, each with `<name>-dlq` (redrive `maxReceiveCount 3`, DLQ retention 14 days) |
+  | Queue policies | Allow `events.amazonaws.com` to `sqs:SendMessage`, only from the matching rule ARN (as in real AWS) |
+  | Rule `order-created` | `{source: orders-svc, detail-type: OrderCreated}` → `payments-q` |
+  | Rule `payment-result` | `{source: payments-svc, detail-type: PaymentSucceeded \| PaymentFailed}` → `notify-q` + `orders-status-q` |
+
+- **Health check** passes only once `/_localstack/init/ready` reports the script `SUCCESSFUL`, and both apps wait for it.
+- `LOCALSTACK_HOST=localstack:4566` + `SQS_ENDPOINT_STRATEGY=path` make queue URLs `http://localstack:4566/queue/us-east-1/000000000000/<name>`, which resolve from the app containers.
+
+**`orders-svc` changes:**
+- `POST /orders` publishes `OrderCreated` (`{order_id, customer_id, total, currency}`) **after the commit**, using boto3 in `asyncio.to_thread`. The endpoint comes from `AWS_ENDPOINT_URL`. If publishing fails, the error is logged and the order is still saved (201).
+- A background consumer (started and stopped in the lifespan) long-polls `orders-status-q`. For each message:
+  1. Run a conditional `UPDATE ... WHERE id=:id AND status='PENDING'`. Duplicates and late conflicting events become no-ops.
+  2. Delete the Redis key `orders:v1:<id>`.
+  3. Delete the message.
+
+  Unknown orders and malformed messages are left on the queue, so they reach the DLQ.
+- New statuses `PAID` and `FAILED` (non-native enum, so no schema migration is needed). New env vars: `AWS_ENDPOINT_URL`, `AWS_REGION`, `EVENT_BUS_NAME`, `ORDERS_STATUS_QUEUE_NAME`, `CONSUMER_ENABLED`, `POLL_WAIT_SECONDS`, `VISIBILITY_TIMEOUT_SECONDS`.
+
+**New `services/payments-svc`** (FastAPI, Python 3.12, same Dockerfile pattern):
+- Long-polls `payments-q` and simulates a payment (`PAYMENT_SUCCESS_RATE`, default **0.9**; `PAYMENT_PROCESSING_DELAY_SECONDS`, set to 2 in compose). Publishes `PaymentSucceeded` or `PaymentFailed` with `{order_id, payment_id, amount, currency, reason}`.
+- **Idempotent by `order_id`:** the `payments` table's primary key is `order_id`. Order of operations: store the result → publish → set `event_published` → **only then delete the message**. Redelivery reuses the stored row, so there's no second charge, and it re-publishes only if the event wasn't sent yet. A concurrent duplicate hits the primary key and reuses the winning row.
+- Has its own **`payments` database** on the same Postgres server. A one-shot `db-init` compose service creates it if missing; unlike `docker-entrypoint-initdb.d`, that also works on the existing volume.
+- Endpoints: `/healthz`, `/readyz` (DB + `GetQueueAttributes` + `DescribeEventBus`), `GET /payments/{order_id}`.
+
+**Tests** (in the Docker `test` stage, Python 3.12.16, warnings as errors):
+
+| Service | Result | Coverage |
+|---|---|---|
+| `orders-svc` | **31 passed** (21 existing + 10 new) | Publishes `OrderCreated`; order saved even if publishing fails; PAID/FAILED + cache invalidation; duplicate result is idempotent; a terminal status isn't overwritten; unknown order is retried; poison messages are kept for the DLQ; a cache-invalidation failure still acknowledges the message |
+| `payments-svc` | **17 passed** | Success/failure; configurable rate; duplicate delivery charges once and publishes once; publish failure keeps the message and the retry reuses the same `payment_id`; poison messages; readiness (DB down, bus missing); config validation |
+
+Both use moto with real rule → SQS delivery. Two problems surfaced along the way:
+- moto's EventBridge needs `moto[events,sqs]`, because of `jsonpath-ng`.
+- `AsyncEngine` can't be monkeypatched, so the tests swap in a stub engine.
+
+**Images:**
+
+| Image | Size | Notes |
+|---|---|---|
+| `orders-svc` | **235 MB** | +27 MB for boto3/botocore |
+| `payments-svc` | **228 MB** | Runtime deps only, no pip, UID 10001, HEALTHCHECK |
+
+**Verified on the running stack** (`docker compose up`, 6 services):
+- **`PENDING → FAILED` (first order, a simulated decline):** `PENDING` with X-Cache `MISS` then `HIT` for about 2 s, then `FAILED` with X-Cache `MISS` (the cache was invalidated). Payment `reason: card_declined (simulated)`.
+- **`PENDING → PAID`** (order `09430c31…`):
+
+  | Time | Service | Event |
+  |---|---|---|
+  | 17:50:52.534 | orders-svc | order created |
+  | .541 | orders-svc | `OrderCreated` published |
+  | 17:50:54.555 | payments-svc | payment SUCCEEDED (after the 2 s delay) |
+  | .568 | payments-svc | `PaymentSucceeded` published |
+  | .579 | orders-svc | `PENDING -> PAID` |
+
+  `GET /orders/{id}` went `PENDING` (MISS, then HIT×3) → **`PAID`** (MISS) at about 2.3 s.
+- **Success rate:** a batch of 20 orders settled in 40 s with **19 PAID / 1 FAILED**. A 10k-draw RNG check gave 90.2%. The payments DB has 23 rows, all `event_published = true`.
+- **Fan-out:** `notify-q` received all 3 results. No consumer yet; it's ready for `notify-svc`.
+- **Queues:** all other queues empty, with **0 messages in every DLQ**.
+- **Live idempotency:** replayed `OrderCreated` twice into `payments-q` for the PAID order. Logged "already processed (SUCCEEDED); duplicate delivery, nothing to do" both times, with the same `payment_id`, 1 payment row, both replays deleted, and the order still `PAID`.
+- **Errors:** 0 ERROR lines from the running app containers. Errors seen earlier (503, connection refused, `QueueDoesNotExist`) all came from a LocalStack restart during setup. The consumers retried with backoff and never crashed.
+
+**Notes / next:**
+- **Transactional outbox:** publishing happens after the commit but isn't atomic with it. The 2 orders created before this change are still `PENDING` because they were never published, which is exactly the gap an outbox (plus a relay) would close.
+- `notify-svc` should consume `notify-q`.
+- Re-resolve the queue URL on `QueueDoesNotExist`. LocalStack keeps no state, so a restart re-creates the queues; with stable path URLs, the consumers recover through their retries.
+- Kubernetes: run the consumers with SQS-based KEDA scaling, and map IAM via Pod Identity.

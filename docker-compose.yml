@@ -1,19 +1,45 @@
-# Local stack for orders-svc + its dependencies.
+# Local stack: orders-svc + payments-svc, Postgres, Redis, LocalStack (SQS + EventBridge).
 #   cp .env.example .env   # then set real passwords (.env is git-ignored)
 #   docker compose up -d --build
-#   curl http://127.0.0.1:8000/readyz
+#   curl http://127.0.0.1:8000/readyz   # orders-svc
+#   curl http://127.0.0.1:8001/readyz   # payments-svc
+#
+# Event flow:
+#   orders-svc --OrderCreated--> orders-bus --> payments-q --> payments-svc
+#   payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --> notify-q, orders-status-q --> orders-svc
 name: eks-platform-local
+
+# LocalStack accepts any credentials; these are its documented dummy values, not secrets.
+x-aws-local: &aws-local
+  AWS_ENDPOINT_URL: http://localstack:4566
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  EVENT_BUS_NAME: orders-bus
+
+x-app-hardening: &app-hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
 
 services:
   orders-svc:
+    <<: *app-hardening
     build:
       context: ./services/orders-svc
       target: runtime
     image: orders-svc:local
     environment:
+      <<: *aws-local
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?set in .env}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:?set in .env}
       REDIS_URL: redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
       CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      ORDERS_STATUS_QUEUE_NAME: orders-status-q
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "127.0.0.1:8000:8000" # localhost only
@@ -22,13 +48,29 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
+      localstack:
+        condition: service_healthy
+
+  payments-svc:
+    <<: *app-hardening
+    build:
+      context: ./services/payments-svc
+      target: runtime
+    image: payments-svc:local
+    environment:
+      <<: *aws-local
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?set in .env}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/payments
+      PAYMENTS_QUEUE_NAME: payments-q
+      PAYMENT_SUCCESS_RATE: ${PAYMENT_SUCCESS_RATE:-0.9}
+      PAYMENT_PROCESSING_DELAY_SECONDS: ${PAYMENT_PROCESSING_DELAY_SECONDS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8001:8000" # localhost only
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      localstack:
+        condition: service_healthy
 
   postgres:
     image: postgres:16
@@ -46,6 +88,27 @@ services:
     restart: unless-stopped
     # No published port: only reachable from the compose network.
 
+  # One-shot: make sure payments-svc has its own database. Idempotent, and
+  # unlike /docker-entrypoint-initdb.d it also works on an existing volume.
+  db-init:
+    image: postgres:16
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:?set in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      PGDATABASE: ${POSTGRES_DB:?set in .env}
+    command:
+      - sh
+      - -c
+      - >-
+        psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'payments'" | grep -q 1
+        && echo "database payments exists"
+        || psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE payments"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   redis:
     image: redis:7
     command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly no"]
@@ -58,7 +121,40 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
-    # No published port: only reachable from the compose network.
+
+  localstack:
+    # 4.14.0 is the last LocalStack release that runs without an account.
+    # Newer images (2026.x) exit unless LOCALSTACK_AUTH_TOKEN is set; to use one,
+    # put the token in .env and switch this tag to latest.
+    image: localstack/localstack:4.14.0
+    environment:
+      SERVICES: sqs,events
+      AWS_DEFAULT_REGION: us-east-1
+      # Queue URLs become http://localstack:4566/queue/<region>/<account>/<name>,
+      # which resolve from the app containers. (boto3 sends every request to
+      # AWS_ENDPOINT_URL anyway; this just keeps the URLs accurate.)
+      LOCALSTACK_HOST: localstack:4566
+      SQS_ENDPOINT_STRATEGY: path
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    volumes:
+      - ./localstack/init/ready.d:/etc/localstack/init/ready.d:ro
+    ports:
+      - "127.0.0.1:4566:4566" # localhost only (for awslocal / debugging)
+    healthcheck:
+      # Healthy only once the init script has run successfully.
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import json, sys, urllib.request
+          d = json.load(urllib.request.urlopen("http://localhost:4566/_localstack/init/ready", timeout=2))
+          sys.exit(0 if d.get("completed") and all(s.get("state") == "SUCCESSFUL" for s in d.get("scripts", [])) else 1)
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
 
 volumes:
   pgdata:

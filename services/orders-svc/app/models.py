@@ -10,8 +10,9 @@ from app.db import Base
 
 
 class OrderStatus(str, enum.Enum):
-    PENDING = "PENDING"
-    CONFIRMED = "CONFIRMED"
+    PENDING = "PENDING"  # created, waiting for payments-svc
+    PAID = "PAID"  # PaymentSucceeded received
+    FAILED = "FAILED"  # PaymentFailed received
     CANCELLED = "CANCELLED"
 
 

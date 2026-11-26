@@ -1,0 +1,6 @@
+# Test-only dependencies; never installed in the runtime image.
+-c requirements.txt
+pytest>=8
+httpx2>=1.0  # starlette>=1.10 TestClient transport
+aiosqlite>=0.20
+moto[events,sqs]>=5.0  # mocks SQS + EventBridge (incl. rule -> SQS target delivery)

@@ -7,3 +7,4 @@ pydantic-settings>=2.3
 sqlalchemy[asyncio]>=2.0,<2.1
 asyncpg>=0.29
 redis>=5.0
+boto3>=1.34

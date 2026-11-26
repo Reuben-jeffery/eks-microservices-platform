@@ -5,3 +5,4 @@ pytest>=8
 httpx2>=1.0  # starlette>=1.10 TestClient transport (replaces httpx)
 aiosqlite>=0.20
 fakeredis>=2.23
+moto[events,sqs]>=5.0  # mocks SQS + EventBridge (incl. rule -> SQS target delivery)

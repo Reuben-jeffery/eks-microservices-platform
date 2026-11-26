@@ -20,6 +20,16 @@ POST /orders
 }
 ```
 
+## Events
+
+- **Publishes** `OrderCreated` (`source: orders-svc`) to EventBridge bus `orders-bus` after the order is committed. If publishing fails, it's logged and the order is still saved (201); a transactional outbox is the next step.
+- **Consumes** `orders-status-q`, which receives `PaymentSucceeded` and `PaymentFailed`, in a background task:
+  1. `UPDATE … SET status = PAID|FAILED WHERE id = :id AND status = 'PENDING'`. Because the update is conditional, duplicates and late conflicting events are no-ops.
+  2. Delete the Redis key `orders:v1:<id>` so the next GET shows the new status.
+  3. Delete the message. Unknown orders and malformed messages are left on the queue, and go to `orders-status-q-dlq` after 3 receives.
+
+Status values: `PENDING → PAID | FAILED` (plus `CANCELLED`, reserved).
+
 ## Configuration (environment variables)
 
 | Variable | Required | Default |
@@ -30,12 +40,15 @@ POST /orders
 | `READINESS_TIMEOUT_SECONDS` | no | `2.0` |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | no | `5` / `5` |
 | `LOG_LEVEL` | no | `INFO` |
+| `AWS_ENDPOINT_URL` | no | unset (real AWS); `http://localstack:4566` locally |
+| `AWS_REGION` / `EVENT_BUS_NAME` / `ORDERS_STATUS_QUEUE_NAME` | no | `us-east-1` / `orders-bus` / `orders-status-q` |
+| `CONSUMER_ENABLED`, `POLL_WAIT_SECONDS`, `VISIBILITY_TIMEOUT_SECONDS` | no | `true`, `10`, `30` |
 
 If either required variable is missing, the service fails at startup.
 
 ## Tests
 
-The tests run in the Dockerfile's `test` stage on Python 3.12. They use SQLite (aiosqlite) and fakeredis, so no services are needed:
+The 31 tests run in the Dockerfile's `test` stage on Python 3.12. They use SQLite (aiosqlite), fakeredis and moto (SQS + EventBridge), so no services are needed:
 
 ```bash
 docker build --target test -t orders-svc:test .
