@@ -101,3 +101,64 @@ The account ID comes from `data.aws_caller_identity` rather than being hard-code
 
 - The bootstrap stack now depends on the bucket it manages. If the bucket is ever lost: remove the `backend "s3"` block, recreate the bucket with local state, then migrate again.
 - To roll back a bad state write, restore an earlier object version in S3 (versioning is on).
+
+## 2026-11-26 — Dev VPC (`terraform/modules/vpc` + `envs/dev`)
+
+**What:** A reusable VPC module wrapping `terraform-aws-modules/vpc/aws` (`~> 5.0`, resolved to **5.21.0**), applied in `terraform/envs/dev` as `eks-platform-dev` (`10.0.0.0/16`, us-east-1a/b/c).
+
+**Module inputs:** `name`, `cidr` (validated as a /16), `azs` (validated as exactly 3), `enable_nat` (bool, default `true`).
+**Outputs:** `vpc_id`, `vpc_cidr_block`, `public_subnet_ids`, `private_subnet_ids`, `database_subnet_ids`, `database_subnet_group_name`, `s3_gateway_endpoint_id`.
+
+**Subnet layout** (calculated from `cidr` with `cidrsubnet`):
+
+| Tier | 1a | 1b | 1c | Route table | Tags |
+|---|---|---|---|---|---|
+| Private (/20) | 10.0.0.0/20 | 10.0.16.0/20 | 10.0.32.0/20 | `eks-platform-dev-private`: local, `0.0.0.0/0` → NAT, S3 prefix list → endpoint | `kubernetes.io/role/internal-elb=1`, `karpenter.sh/discovery=eks-platform-dev` |
+| Public (/24) | 10.0.48.0/24 | 10.0.49.0/24 | 10.0.50.0/24 | `eks-platform-dev-public`: local, `0.0.0.0/0` → IGW | `kubernetes.io/role/elb=1` |
+| Database (/24) | 10.0.52.0/24 | 10.0.53.0/24 | 10.0.54.0/24 | `eks-platform-dev-db`: **local only, no internet route** | — |
+
+The private subnets are /20s because the EKS VPC CNI gives each pod a real VPC IP. 10.0.55.0 – 10.0.255.255 is free for later.
+
+**Other settings:**
+- DNS hostnames and DNS support are on.
+- One NAT gateway (`single_nat_gateway = true`, controlled by `enable_nat`), in the us-east-1a public subnet with an Elastic IP.
+- DB subnet group `eks-platform-dev` spans the 3 database subnets.
+- `create_database_subnet_route_table = true`, with the internet-gateway and NAT routes for DB subnets explicitly off.
+- S3 **gateway** VPC endpoint (`com.amazonaws.us-east-1.s3`) attached to the private route table.
+- The module manages the VPC's default route table, NACL and security group. The default security group has no rules.
+- Default tags: `Project=eks-platform`, `Env=dev`, `ManagedBy=terraform`.
+
+**How:**
+1. `terraform init` → `fmt -check -recursive` → `validate` → `plan` (30 resources, reviewed).
+2. Changed before applying: added the DB route table and the S3 endpoint. Re-plan diff: +2 resources (`aws_route_table.database`, `aws_vpc_endpoint.s3`), nothing else changed.
+3. `terraform apply tfplan`: **32 added, 0 changed, 0 destroyed.**
+
+**Verified with the AWS CLI:**
+- DNS hostnames and support are `true`.
+- Each subnet's route table and routes match the table above. The DB subnets only have `10.0.0.0/16 → local`.
+- The S3 endpoint is `available`, type Gateway, attached to the private route table.
+- The NAT gateway is `available` in the us-east-1a public subnet.
+- The DB subnet group status is `Complete` with all 3 subnets.
+- The state is at `s3://eks-platform-tfstate-<ACCOUNT_ID>/dev/terraform.tfstate` (AES256), and no lock file was left behind.
+- A follow-up `terraform plan -detailed-exitcode` returned 0 (no drift).
+
+**IDs:**
+
+| Resource | ID |
+|---|---|
+| VPC | `vpc-006a77bf6234374dd` |
+| NAT gateway | `nat-0132451d1456f322d` |
+| S3 endpoint | `vpce-00bc17c099e6ddebc` |
+
+**Cost (us-east-1):** about **$36.50/month** fixed:
+- NAT gateway: $0.045/hr ≈ $32.85
+- Elastic IP: $0.005/hr ≈ $3.65
+- Everything else, including the S3 gateway endpoint: free
+
+Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ traffic from 1b/1c to the NAT in 1a. S3 traffic from the private subnets skips NAT through the endpoint.
+
+⚠️ This is above the $20 `monthly-cost-guard` budget: expect the 50% alert after about 8 days. To pause the cost, set `enable_nat = false` in `envs/dev/main.tf` and apply. That removes the NAT gateway and EIP; the rest of the VPC is free.
+
+**Notes:**
+- A single NAT gateway is a single point of failure (us-east-1a). That's fine for dev; prod should use one per AZ.
+- Next cost saver to consider: ECR interface endpoints. They're not free (~$7.30/month per AZ each), so they're only worth it once image pulls through NAT get large.
