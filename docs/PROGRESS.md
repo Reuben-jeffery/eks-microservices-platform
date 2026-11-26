@@ -162,3 +162,75 @@ Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ tra
 **Notes:**
 - A single NAT gateway is a single point of failure (us-east-1a). That's fine for dev; prod should use one per AZ.
 - Next cost saver to consider: ECR interface endpoints. They're not free (~$7.30/month per AZ each), so they're only worth it once image pulls through NAT get large.
+
+## 2026-11-26 — Dev EKS cluster (`terraform/modules/eks` + `envs/dev`)
+
+**What:** A reusable EKS module wrapping `terraform-aws-modules/eks/aws` (`~> 21.0`, resolved to **21.30.2**, the latest major), applied in `envs/dev` as cluster **`eks-platform-dev`** on Kubernetes **1.37**, using the dev VPC's private subnets.
+
+**Provider upgrade (required by EKS v21, which needs `aws >= 6.59`):**
+- AWS provider `~> 5.0` → `~> 6.0` (locked at **6.74.0**) in `envs/dev`, `modules/vpc` and `modules/eks`.
+- VPC module `~> 5.0` → `~> 6.0` (**6.9.0**). `data.aws_region.current.name` → `.region` (fixes a deprecation warning).
+- A plan-only test on a copy first confirmed **0 changes** to the live VPC. The real plan then showed all 32 VPC resources as no-op.
+- `terraform/bootstrap` stays on `~> 5.0`; it's a separate stack and unaffected.
+
+**Cluster settings (verified with `aws eks describe-cluster`):**
+
+| Setting | Value |
+|---|---|
+| Version / upgrade policy | 1.37 (standard support until 2027-12-01) / `STANDARD`: AWS auto-upgrades instead of moving to paid extended support ($0.60/hr) |
+| Subnets | 3 private subnets, for both the control plane and the nodes |
+| API endpoint | Private ✅; public ✅ only from the admin IP `/32` (`var.admin_cidrs`, set in git-ignored `terraform.tfvars`; see `terraform.tfvars.example`) |
+| Auth | `authentication_mode = API`, no `aws-auth` ConfigMap (confirmed `NotFound`). `enable_cluster_creator_admin_permissions = false` |
+| Admin access | Access entry `user/Jeff-admin` → `AmazonEKSClusterAdminPolicy`, cluster scope |
+| Control plane logs | api, audit, authenticator → `/aws/eks/eks-platform-dev/cluster`, **7-day** retention |
+| Secrets encryption | Customer-managed KMS key (module default) |
+| IRSA | IAM OIDC provider created (module default). Pod Identity agent also installed |
+| Node SG tag | `karpenter.sh/discovery=eks-platform-dev` |
+
+**Add-ons** (all `ACTIVE`):
+
+| Add-on | Version |
+|---|---|
+| vpc-cni | v1.23.3-eksbuild.2 (installed before nodes) |
+| eks-pod-identity-agent | v1.5.0-eksbuild.3 (installed before nodes) |
+| coredns | v1.14.7-eksbuild.35 |
+| kube-proxy | v1.37.0-eksbuild.39 |
+
+**Node group `system`:**
+- 2× **m7i-flex.large** (2 vCPU / 8 GiB), ON_DEMAND, min 2 / max 2 / desired 2.
+- Label `role=system`, Amazon Linux 2023, IMDSv2 required (hop limit 1).
+- Nodes are in us-east-1b (10.0.27.101) and us-east-1c (10.0.41.1).
+
+**How it went:**
+1. `init -upgrade` → `fmt` → `validate` → `plan` (37 to add, VPC no-op). Added `upgrade_policy = STANDARD`; re-plan diff: only `aws_eks_cluster.upgrade_policy` changed.
+2. First apply: the cluster, add-ons, IAM and security groups were created (control plane took 11m42s). **The node group got stuck in `CREATING`.** The ASG reported: `InvalidParameterCombination - The specified instance type is not eligible for Free Tier.`
+3. Cause: the account is on the **AWS Free plan** (`aws freetier get-account-plan-state`), which only allows free-tier-eligible types: t3/t4g/t8i/t9g micro and small, c7i-flex.large, m7i-flex.large. t3.medium is blocked.
+4. Decision: stay on the Free plan and switch to **m7i-flex.large**, min 2 / max 2. Interrupted the stuck apply with SIGINT; the lock was released and the node group was marked tainted.
+5. Re-plan: replace the node group (`replace_because_tainted`, t3.medium → m7i-flex.large, max 3 → 2), plus the remaining coredns and kube-proxy add-ons. Apply: **3 added, 0 changed, 1 destroyed**. The new node group took 1m41s; deleting the old one took 14m14s.
+
+**Verified:**
+- `aws eks update-kubeconfig --region us-east-1 --name eks-platform-dev`, then `kubectl get nodes`: **both nodes `Ready`**, v1.37.1-eks, `role=system`, m7i-flex.large.
+- `kubectl auth whoami` shows Jeff-admin's principal ID.
+- All 8 kube-system pods are `Running`: aws-node, coredns, eks-pod-identity-agent and kube-proxy, two of each.
+- State has no tainted or deposed objects and no lock file left. `terraform plan -detailed-exitcode` returned 0.
+
+**Tooling:** Installed `kubectl` **v1.37.3** to `~/.local/bin` (SHA256 verified against dl.k8s.io).
+
+**Cost (us-east-1, on-demand):**
+
+| Item | Rate | ≈ Monthly |
+|---|---|---|
+| EKS control plane | $0.10/hr | $73.00 |
+| 2× m7i-flex.large | ~$0.096/hr each | ~$70.00 |
+| Node root disks | 2× 20 GB gp3 | ~$3.20 |
+| KMS key | | ~$1.00 |
+| Control plane logs | $0.50/GB ingested | ~$0.50–2.50 |
+| **EKS subtotal** | | **≈ $148** |
+| **With the VPC (NAT + EIP ≈ $36.50)** | ≈ $0.25/hr | **≈ $184** (~$6/day) |
+
+**⚠️ Account notes:**
+- **AWS Free plan:** $131.46 credits left (as of this entry); the **plan expires 2026-12-13**. At about $6/day, the credits cover roughly 3 weeks, but the plan ends first. AWS closes Free-plan accounts when the plan expires or credits run out, unless the account is upgraded to the paid plan.
+- **The `monthly-cost-guard` budget won't alert while credits cover the spend:** it uses `IncludeCredit: true`, so net spend shows about $0. Watch remaining credits with `aws freetier get-account-plan-state`, or change the budget to exclude credits.
+- To stop the spend, destroy the EKS module (`terraform destroy -target=module.eks`) and/or set `enable_nat = false`.
+- The `modules/eks` default instance type is still `t3.medium`, which this account can't launch. `envs/dev` overrides it.
+- The public endpoint only allows the current admin IP. If that IP changes, update `terraform.tfvars` and apply.
