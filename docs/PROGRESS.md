@@ -301,3 +301,53 @@ Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ tra
 - The on-demand vCPU quota is 16: 4 for the system nodes plus at most 8 from Karpenter.
 - Karpenter preferred c7i-flex.large (cheapest) and packed everything into one AZ (us-east-1c). Add a topology spread constraint to workloads if they need to be spread across AZs.
 - The controller has no CPU/memory requests (chart default). Consider setting requests once more workloads share the system nodes.
+
+## 2026-11-26 — Teardown to save credits: EKS + Karpenter destroyed, NAT off
+
+**Why:** The account is on the AWS Free plan ($131.46 credits, expires 2026-12-13). With EKS running, the dev environment cost about $6/day. It's now back to the free VPC only.
+
+**How:**
+
+1. Pre-checks: 0 Karpenter NodeClaims, 0 Karpenter EC2 instances and 0 `LoadBalancer` services, so nothing would be stranded once the controller was gone.
+2. `terraform plan -destroy -target=module.karpenter -target=module.eks -out=destroy.tfplan`:
+
+   | Group | To destroy |
+   |---|---|
+   | `module.karpenter` | 21 |
+   | `module.eks` | 37 |
+   | Dependent root resources: `helm_release.karpenter` and both `kubectl_manifest`s | 3 |
+   | **Total** | **61** (0 add/change, VPC untouched) |
+
+3. Applied it, in dependency order: NodePool/EC2NodeClass → Helm release → Karpenter AWS resources → add-ons → node group (8m10s) → cluster (2m55s) → security groups. Result: **0 added, 0 changed, 61 destroyed**.
+4. Set `enable_nat = false` in `envs/dev/main.tf`.
+5. `terraform plan -target=module.vpc`: 3 to destroy (`aws_route.private_nat_gateway`, `aws_nat_gateway.this`, `aws_eip.nat`). An untargeted plan would have shown **59 to add**, re-creating EKS.
+6. Applied it: **0 added, 0 changed, 3 destroyed** (NAT gateway took 1m2s).
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| EC2 instances (not terminated), all regions | 0 |
+| NAT gateways (active), all regions | 0 (`nat-0132451d1456f322d` is `deleted`) |
+| Elastic IPs, all regions | 0 |
+| EKS clusters, all regions | 0 |
+| EBS volumes / ALB-NLB / classic ELB (us-east-1) | 0 / 0 / 0 |
+| Public IPv4 addresses in the VPC | 0 |
+| Leftover Karpenter instance profile / IAM roles / ENIs | none |
+| KMS key (EKS secrets) | `PendingDeletion`, deletes 2026-12-26 (not billed while pending) |
+
+- **Left in `vpc-006a77bf6234374dd` (all free):** 9 subnets, 4 route tables, the IGW, the S3 gateway endpoint, DB subnet group `eks-platform-dev`, and the default SG.
+- The private route table now has only `10.0.0.0/16 → local` and S3 prefix list → `vpce-00bc17c099e6ddebc`, so private subnets have no internet egress.
+- Terraform state holds 30 VPC resources and nothing else. `terraform plan -target=module.vpc -detailed-exitcode` returned 0.
+
+**Cost now:** about **$0/day**. Remaining credits showed $131.46 right after the teardown; billing lags several hours, so the day's EKS usage hadn't been deducted yet.
+
+**⚠️ Before the next apply in `envs/dev`:** the config still declares `module.eks` and `module.karpenter`, so a plain `terraform apply` re-creates the cluster (~59 resources).
+- **While EKS should stay off:** use `terraform plan/apply -target=module.vpc` for VPC changes.
+- **To bring EKS back:**
+  1. Set `enable_nat = true` (nodes need egress to pull images and reach AWS APIs).
+  2. `terraform apply -target=module.vpc`.
+  3. `terraform apply` to re-create EKS and Karpenter.
+  4. `aws eks update-kubeconfig --region us-east-1 --name eks-platform-dev`.
+  5. Check that `admin_cidrs` in `terraform.tfvars` still matches your current IP.
+- **Possible follow-up:** an `enable_eks` toggle so teardown and re-create is a single variable.

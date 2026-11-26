@@ -8,7 +8,7 @@ module "vpc" {
   name       = local.name
   cidr       = "10.0.0.0/16"
   azs        = ["us-east-1a", "us-east-1b", "us-east-1c"]
-  enable_nat = true
+  enable_nat = false # NAT gateway + EIP cost ~$36.50/month; off while EKS is torn down. Set true before re-creating EKS (nodes need egress).
 }
 
 data "aws_iam_user" "jeff_admin" {
