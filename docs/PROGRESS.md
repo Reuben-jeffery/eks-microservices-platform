@@ -40,3 +40,33 @@
 
 - IAM group `Admins` (with `AdministratorAccess`) and IAM user `Jeff-admin`. The CLI profile `Jeff-admin` (us-east-1) is the default via `AWS_PROFILE` in `~/.bashrc`.
 - The root user has no access keys and MFA is enabled. The root CLI login session was removed from this machine.
+
+## 2026-11-26 — Terraform remote state: bootstrap bucket + dev backend
+
+**What:** Created the S3 bucket that holds Terraform remote state, and pointed the `dev` environment at it.
+
+**Tooling:** Installed Terraform **v1.17.2** to `~/.local/bin/terraform` (needs ≥ 1.10 for S3-native state locking). The download's HashiCorp GPG signature and SHA256 checksum were verified. AWS provider `hashicorp/aws` is `~> 5.0`, locked at **5.100.0** in `terraform/bootstrap/.terraform.lock.hcl`.
+
+**`terraform/bootstrap`** (keeps its own state locally; it can't be stored in the bucket it creates):
+
+| Resource | Setting |
+|---|---|
+| `aws_s3_bucket.tfstate` | `eks-platform-tfstate-<ACCOUNT_ID>` (us-east-1), `lifecycle { prevent_destroy = true }` |
+| `aws_s3_bucket_versioning` | `Enabled`, so every past state version is kept |
+| `aws_s3_bucket_server_side_encryption_configuration` | SSE-S3 (`AES256`) |
+| `aws_s3_bucket_public_access_block` | All four blocks `true` |
+
+The account ID comes from `data.aws_caller_identity` rather than being hard-coded.
+
+**How:** `terraform init` → `fmt -check` → `validate` → `plan -out=tfplan` (reviewed: 4 to add, 0 to change, 0 to destroy) → `apply tfplan`.
+
+**Verified:**
+- AWS CLI shows versioning `Enabled`, encryption `AES256`, and all public-access blocks `true`.
+- A follow-up `terraform plan -detailed-exitcode` returned 0 (no drift).
+
+**`terraform/envs/dev/backend.tf`:** S3 backend using that bucket, key `dev/terraform.tfstate`, region `us-east-1`, `use_lockfile = true` (S3 lock file, no DynamoDB table), `encrypt = true`. `terraform init` in `envs/dev` configured the backend successfully. No state has been written yet.
+
+**Notes:**
+- The bootstrap state (`terraform/bootstrap/terraform.tfstate`) exists **only on this machine** and is git-ignored. If it's lost, recover by running `terraform import` against the existing bucket.
+- `.gitignore` now also excludes saved plan files (`tfplan`, `*.tfplan`).
+- To actually delete the bucket you must first remove `prevent_destroy`, then empty every object version.

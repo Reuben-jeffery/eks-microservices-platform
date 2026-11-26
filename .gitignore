@@ -5,6 +5,8 @@
 *.tfvars
 crash.log
 .terraform.lock.hcl.bak
+tfplan
+*.tfplan
 # Secrets / creds
 .env
 *.pem
