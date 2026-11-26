@@ -7,6 +7,8 @@ crash.log
 .terraform.lock.hcl.bak
 tfplan
 *.tfplan
+# Backend partial config: holds the state bucket name (contains the AWS account ID)
+backend.hcl
 # Secrets / creds
 .env
 *.pem

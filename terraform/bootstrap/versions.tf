@@ -12,8 +12,10 @@ terraform {
   # then migrated into that same bucket (terraform init -migrate-state).
   # If the bucket is ever lost, remove this block, re-apply with local state,
   # and migrate again.
+  #
+  # Bucket name (contains the account ID) comes from git-ignored backend.hcl:
+  #   cp backend.hcl.example backend.hcl && terraform init -backend-config=backend.hcl
   backend "s3" {
-    bucket       = "eks-platform-tfstate-<ACCOUNT_ID>"
     key          = "bootstrap/terraform.tfstate"
     region       = "us-east-1"
     use_lockfile = true

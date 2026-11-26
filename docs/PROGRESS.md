@@ -351,3 +351,23 @@ Traffic adds $0.045/GB processed by NAT, plus $0.01/GB each way for cross-AZ tra
   4. `aws eks update-kubeconfig --region us-east-1 --name eks-platform-dev`.
   5. Check that `admin_cidrs` in `terraform.tfvars` still matches your current IP.
 - **Possible follow-up:** an `enable_eks` toggle so teardown and re-create is a single variable.
+
+## 2026-11-26 — Pre-publish secret scan and redaction
+
+**Scan** (full history, before the first push):
+- `gitleaks git` 8.30.1 over all 8 commits: **no leaks found**.
+- Manual `git log -p` checks found:
+  - **None:** AWS access/secret keys, private keys or tokens, committed `.tfstate`/`.tfvars`/plans/`.terraform/`, or the admin IP.
+  - **Personal or account details:** the AWS account ID (6 places) and the budget alert email (1 place).
+
+**Redaction:**
+- Rewrote all 8 commits with `git filter-branch`: account ID → `<ACCOUNT_ID>`, alert email → `<ALERT_EMAIL>`. Neither appeared in any commit message.
+- Removed the old refs, expired the reflog and ran `gc --prune=now`. A pre-rewrite backup bundle was kept outside the repo.
+
+**Backend partial config** (keeps the account-ID-bearing bucket name out of git):
+- `terraform/envs/dev/backend.tf` and `terraform/bootstrap/versions.tf` no longer set `bucket`.
+- Each stack reads it from a git-ignored `backend.hcl`. `backend.hcl.example` is committed and `.gitignore` has `backend.hcl` added.
+- Usage: `cp backend.hcl.example backend.hcl` (fill in the account ID), then `terraform init -backend-config=backend.hcl`.
+- Verified: both stacks re-initialized against their existing state with no migration. The `bootstrap` plan and the `envs/dev` VPC plan both return no changes.
+
+**Still public by design:** the commit author email, the AWS resource IDs in this log (not reachable from outside the account), and the `Jeff-admin` IAM user name.
