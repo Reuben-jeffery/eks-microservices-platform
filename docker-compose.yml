@@ -5,10 +5,16 @@
 #   curl http://127.0.0.1:8001/readyz   # payments-svc
 #   curl http://127.0.0.1:8002/readyz   # notify-svc
 #
-# Event flow:
-#   orders-svc --(outbox_events, same tx as the order; relay)--OrderCreated--> orders-bus --> payments-q --> payments-svc
-#   payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --> orders-status-q --> orders-svc
-#                                                    --> notify-q --> notify-svc (one notification per event id)
+# Event flow (every arrow through orders-bus is an EventBridge rule -> SQS queue):
+#
+#   1. orders-svc    POST /orders saves the order + an outbox row in one transaction;
+#                    the relay publishes it as OrderCreated
+#   2. orders-bus    OrderCreated                      -> payments-q      -> payments-svc
+#   3. payments-svc  simulates the payment, publishes PaymentSucceeded | PaymentFailed
+#   4. orders-bus    PaymentSucceeded | PaymentFailed  -> orders-status-q -> orders-svc (PENDING -> PAID | FAILED)
+#                                                      -> notify-q        -> notify-svc (one notification per event id)
+#
+#   Every queue has a <name>-dlq (3 failed receives -> dead-lettered).
 name: eks-platform-local
 
 # LocalStack accepts any credentials; these are its documented dummy values, not secrets.

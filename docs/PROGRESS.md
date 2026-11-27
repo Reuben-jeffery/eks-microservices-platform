@@ -673,3 +673,18 @@ It's built with FastAPI on Python 3.12 using the same multi-stage Dockerfile pat
 - **Dedupe is per event, not per order:** this was the requirement. It holds because `payments-svc` publishes one result per order (`event_published` flag). If that publish were retried after a timeout, it would create a new event id and therefore a second notification. To rule that out, also key on `(order_id, detail-type)`.
 - **Next:** a real channel (SES), and metrics for `notification_sent`, `duplicate_skipped` and DLQ depth.
 - **No `jq` locally:** the README's `jq` one-liner needs it installed (`sudo apt install jq`).
+
+## 2026-11-27 — Root README: human-readable project guide
+
+**What:** `README.md` was only a title. It now explains the whole repo:
+- **How it works:** a Mermaid diagram of the event flow and a step-by-step table.
+- **Layout:** an annotated folder tree, plus a table of what each service's files do.
+- **Services:** endpoints and ports for all three services.
+- **Reliability:** a table of each failure, its fix, and which service handles it.
+- **Infrastructure:** what each Terraform layer creates.
+- **Running and testing:** local run commands and test commands.
+- **Guardrails and roadmap:** security and cost guardrails, and planned work.
+
+**How:** documentation only, with no code changes. The event-flow comment at the top of `docker-compose.yml` was rewritten as numbered steps.
+
+**Verified:** `docker compose config -q` passes. Every fact in the README was checked against the code: ports, test counts (37 / 17 / 21), Terraform versions, subnets, NodePool settings, and the current state (VPC only, NAT off). It contains no account ID, email address or IP.

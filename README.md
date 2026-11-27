@@ -1,1 +1,258 @@
 # EKS Microservices Platform
+
+A portfolio project with two parts:
+
+- **An event-driven order system:** three small Python services that talk through AWS messaging.
+- **The AWS infrastructure to run it:** Terraform for VPC, EKS and Karpenter.
+
+Everything runs locally with Docker Compose and LocalStack, with no AWS bill. The cloud side is built and tested with Terraform, then torn down to save credits.
+
+> **Status:** the three services run end to end locally. The dev VPC is live on AWS (free); EKS and Karpenter were built, verified, then destroyed to save credits. The full build history, with what was verified at each step, is in [`docs/PROGRESS.md`](docs/PROGRESS.md).
+
+---
+
+## Contents
+
+1. [How it works](#how-it-works)
+2. [Repository layout](#repository-layout)
+3. [The services](#the-services)
+4. [Reliability patterns](#reliability-patterns)
+5. [Infrastructure (Terraform)](#infrastructure-terraform)
+6. [Run it locally](#run-it-locally)
+7. [Tests](#tests)
+8. [Security and cost guardrails](#security-and-cost-guardrails)
+9. [Roadmap](#roadmap)
+
+---
+
+## How it works
+
+A customer places an order. A payment is attempted. The order status is updated and the customer is notified. Services never call each other directly: every step goes through the event bus.
+
+```mermaid
+flowchart LR
+    client([Client]) -->|POST /orders| orders
+
+    subgraph orders-svc
+        orders[API] -->|same transaction| db[(Postgres<br/>orders + outbox)]
+        relay[Outbox relay] -->|reads unpublished rows| db
+        consumer[Status consumer]
+    end
+
+    relay -->|OrderCreated| bus{{EventBridge<br/>orders-bus}}
+    bus --> pq[[payments-q]] --> payments[payments-svc]
+    payments -->|PaymentSucceeded /<br/>PaymentFailed| bus
+    bus --> sq[[orders-status-q]] --> consumer
+    bus --> nq[[notify-q]] --> notify[notify-svc]
+
+    consumer -->|PENDING → PAID / FAILED| db
+    notify -->|dedupe by event id| redis[(Redis)]
+    orders -->|read cache| redis
+```
+
+**Step by step:**
+
+| # | What happens | Where |
+|---|---|---|
+| 1 | `POST /orders` saves the order (`PENDING`) **and** an `OrderCreated` event row in one database transaction | orders-svc |
+| 2 | A background relay publishes unsent event rows to EventBridge every second | orders-svc |
+| 3 | EventBridge routes `OrderCreated` to `payments-q` | rule `order-created` |
+| 4 | payments-svc simulates a payment (90 % success) and publishes `PaymentSucceeded` or `PaymentFailed` | payments-svc |
+| 5 | EventBridge sends the result to **two** queues: `orders-status-q` and `notify-q` | rule `payment-result` |
+| 6 | orders-svc updates the order to `PAID` or `FAILED` | orders-svc |
+| 7 | notify-svc logs `Order {id} confirmed` or `Order {id} payment failed`, once per event | notify-svc |
+
+Every queue has a dead-letter queue (`<name>-dlq`). A message that fails 3 times is moved there instead of being retried forever.
+
+---
+
+## Repository layout
+
+```text
+eks-microservices-platform/
+│
+├── services/                      ← application code (Python 3.12, FastAPI)
+│   ├── orders-svc/                  order API, outbox relay, status consumer
+│   │   ├── app/                       source code
+│   │   ├── migrations/                Alembic database migrations (0001–0003)
+│   │   ├── tests/                     pytest suite (37 tests)
+│   │   ├── Dockerfile                 multi-stage build (tests run during the build)
+│   │   └── README.md                  service details
+│   ├── payments-svc/                payment simulator (17 tests)
+│   └── notify-svc/                  customer notifications (21 tests)
+│
+├── terraform/                     ← AWS infrastructure
+│   ├── bootstrap/                   S3 bucket that stores Terraform state (run once)
+│   ├── modules/
+│   │   ├── vpc/                       network: 3 AZs, public/private/database subnets
+│   │   └── eks/                       Kubernetes cluster + system node group
+│   └── envs/dev/                    the dev environment: wires the modules together,
+│                                    plus Karpenter (karpenter.tf)
+│
+├── localstack/init/ready.d/       ← creates the bus, queues, DLQs and rules locally
+├── tests/karpenter/inflate.yaml   ← load test that makes Karpenter add nodes
+├── docker-compose.yml             ← the whole local stack in one file
+├── .env.example                   ← copy to .env and set passwords (.env is git-ignored)
+└── docs/PROGRESS.md               ← dated build log: what, how, verified, notes
+```
+
+**What's inside each service:**
+
+| File | orders-svc | payments-svc | notify-svc |
+|---|---|---|---|
+| `app/main.py` | HTTP API + startup/shutdown | HTTP API + startup | HTTP probes + startup |
+| `app/config.py` | Settings, all from environment variables | same | same |
+| Core logic | `outbox.py` (relay), `events.py` (status consumer) | `processor.py` (payment consumer) | `notifier.py` (notification consumer) |
+| Data | `models.py` (Order, OutboxEvent) | `models.py` (Payment) | Redis keys only |
+| Extra | `migrations/` (Alembic) | `db.py` | `logging_json.py` (JSON logs) |
+
+---
+
+## The services
+
+### orders-svc (port 8000)
+
+| Endpoint | What it does |
+|---|---|
+| `POST /orders` | Validates the order, computes the total, saves it as `PENDING` with its `OrderCreated` event. Returns `201` |
+| `GET /orders/{id}` | Returns the order. Cached in Redis for 60 s (`X-Cache: HIT` or `MISS`) |
+| `GET /healthz` | Is the process alive? |
+| `GET /readyz` | Can it reach Postgres and Redis? `503` if not |
+
+Example:
+
+```bash
+curl -X POST http://127.0.0.1:8000/orders -H 'content-type: application/json' -d '{
+  "customer_id": "cust-123",
+  "currency": "USD",
+  "items": [{"sku": "SKU-1", "quantity": 2, "unit_price": "12.50"}]
+}'
+```
+
+Details: [`services/orders-svc/README.md`](services/orders-svc/README.md)
+
+### payments-svc (port 8001)
+
+- Reads `OrderCreated` from `payments-q` and simulates a payment.
+- **Success rate** is set with `PAYMENT_SUCCESS_RATE`, default `0.9`.
+- **Publishes** the result back to the bus.
+- **Data:** keeps its own `payments` database, one row per order.
+- **Endpoint:** `GET /payments/{order_id}` shows the payment.
+
+### notify-svc (port 8002)
+
+- Reads payment results from `notify-q` and sends one notification per event. For now, a notification is a structured JSON log line.
+- **Duplicate protection:** remembers each event ID in Redis for 24 hours, so a redelivered message never notifies twice.
+
+Details: [`services/notify-svc/README.md`](services/notify-svc/README.md)
+
+---
+
+## Reliability patterns
+
+SQS and EventBridge deliver messages **at least once**, and anything can fail mid-step. Each service is designed so that retries and duplicates are harmless:
+
+| Problem | Solution | Service |
+|---|---|---|
+| The order is saved but the event is lost (crash, EventBridge down) | **Transactional outbox:** the order and its event are written in one transaction; a relay publishes later and retries until it succeeds | orders-svc |
+| Two relay replicas send the same event | `SELECT … FOR UPDATE SKIP LOCKED`: each row is locked by one relay at a time | orders-svc |
+| `OrderCreated` arrives twice, so the customer is charged twice | **Idempotent by `order_id`:** one payment row per order; a repeat is ignored (the stored result is only published if it wasn't already) | payments-svc |
+| A late or duplicate payment result overwrites the status | **Conditional update:** `UPDATE … WHERE status = 'PENDING'`; later results are ignored | orders-svc |
+| A payment result arrives twice, so two notifications go out | **Dedupe by event id:** Redis `SET NX`, 24 h TTL | notify-svc |
+| A message can never be processed (bad JSON, unknown type) | Left on the queue, then moved to a **DLQ** after 3 attempts | all |
+| A worker crashes mid-message | The message is **deleted only after it's fully handled**, so SQS redelivers it | all |
+| A dependency is down | `/readyz` returns `503`; consumers retry with backoff instead of crashing | all |
+
+Each pattern was also tested on the running stack (for example by pausing LocalStack and replaying messages on purpose). The results are in [`docs/PROGRESS.md`](docs/PROGRESS.md).
+
+---
+
+## Infrastructure (Terraform)
+
+**Tools:** Terraform ≥ 1.10, AWS provider v6, and the `terraform-aws-modules` community modules.
+
+| Layer | What it creates | Notes |
+|---|---|---|
+| `bootstrap/` | S3 bucket for Terraform state | Versioned, encrypted, public access blocked, `prevent_destroy`. State locking uses S3 lockfiles (`use_lockfile`), with no DynamoDB table |
+| `modules/vpc` | VPC `10.0.0.0/16` across 3 AZs | Public, private and database subnets; the database subnets have no internet route; a single NAT gateway (currently **off**); a free S3 gateway endpoint |
+| `modules/eks` | EKS 1.37 cluster | Private and public API endpoint, with public access limited to an admin IP; access-entry auth; add-ons vpc-cni, coredns, kube-proxy, pod-identity-agent; control-plane logs kept 7 days; 2 × `m7i-flex.large` system nodes |
+| `envs/dev/karpenter.tf` | Karpenter 1.15.3 autoscaler | IAM via Pod Identity. NodePool: on-demand `m7i-flex.large` / `c7i-flex.large`, max 8 vCPU, scales down empty or underused nodes after 1 min |
+
+**Typical commands** (from `terraform/envs/dev`):
+
+```bash
+terraform init -backend-config=backend.hcl   # backend.hcl is git-ignored; copy from backend.hcl.example
+terraform plan
+terraform apply
+```
+
+> **Current state:** only the VPC exists (`enable_nat = false`, so it costs $0). The code still declares EKS and Karpenter, so a plain `terraform apply` would **re-create the cluster**. While it's off, use `terraform apply -target=module.vpc`.
+
+---
+
+## Run it locally
+
+**You need:** Docker with Compose v2.
+
+```bash
+cp .env.example .env              # then replace the change-me passwords
+docker compose up -d --build      # builds the 3 services and runs their tests during the build
+```
+
+**Services:**
+
+| Service | URL |
+|---|---|
+| orders-svc | http://127.0.0.1:8000/readyz |
+| payments-svc | http://127.0.0.1:8001/readyz |
+| notify-svc | http://127.0.0.1:8002/readyz |
+| LocalStack (SQS + EventBridge) | http://127.0.0.1:4566 |
+
+All ports are bound to `127.0.0.1` only. Postgres and Redis are not exposed at all.
+
+**Useful commands:**
+
+```bash
+docker compose logs -f notify-svc        # watch notifications arrive
+docker compose pause localstack          # simulate an AWS outage (keeps state)
+docker compose unpause localstack
+docker compose down                      # stop everything, keep the database volume
+```
+
+> Use `pause`, not `stop`, to simulate an outage. LocalStack keeps no state, so `stop` deletes all queues and rules. They are re-created on start, but events published in the meantime are lost.
+
+---
+
+## Tests
+
+Each service's tests run **inside its Docker build** (the `test` stage), so a failing test fails the build. The tests need no real services: they use moto (fake AWS), fakeredis and SQLite.
+
+| Service | Tests | Command |
+|---|---|---|
+| orders-svc | 37 | `docker build --target test services/orders-svc` |
+| payments-svc | 17 | `docker build --target test services/payments-svc` |
+| notify-svc | 21 | `docker build --target test services/notify-svc` |
+
+---
+
+## Security and cost guardrails
+
+- **No secrets in git:** passwords live in `.env`; the state-bucket name and admin IP live in `backend.hcl` and `terraform.tfvars`. All of these are git-ignored. History is scanned with **gitleaks** before every push.
+- **Hardened containers:**
+  - Run as a non-root user (UID 10001).
+  - Read-only filesystem, all Linux capabilities dropped, `no-new-privileges`.
+  - No pip in the final image.
+- **AWS access:** a dedicated IAM admin user instead of the root user; the root access key was deleted.
+- **Cost controls:**
+  - The AWS Budget `monthly-cost-guard` ($20/month) sends email alerts at 50 % and 80 % of actual spend and 100 % of forecast.
+  - Expensive resources (EKS, NAT gateway) are destroyed when not in use.
+
+---
+
+## Roadmap
+
+- Deploy the services to EKS with Helm and Argo CD (GitOps).
+- Scale the consumers on queue depth (KEDA) and give them AWS access through EKS Pod Identity.
+- Move data to managed AWS services: Aurora (Postgres) and ElastiCache (Redis).
+- Observability: metrics, dashboards and alerts (for example, unpublished outbox rows and DLQ depth).
+- Load tests (k6) and chaos tests.
