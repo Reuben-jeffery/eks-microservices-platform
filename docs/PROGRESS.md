@@ -756,3 +756,120 @@ It's built with FastAPI on Python 3.12 using the same multi-stage Dockerfile pat
 - **Argo CD:** an Application per service pointing at `charts/microservice` + `deploy/<svc>.yaml`.
 - **Topology spread:** use `whenUnsatisfiable: DoNotSchedule` for zones once the cluster has at least 3 AZs of capacity.
 - **The kind cluster is still running** (`deploy/local/down.sh` removes it). `docker compose start` brings the Compose stack back.
+
+## 2026-11-27 — AWS app infrastructure in Terraform (planned, not applied) + TLS/secrets in the apps
+
+**What:** Terraform in `terraform/envs/dev` for:
+- ECR, RDS PostgreSQL 16, ElastiCache Redis 7.1, the EventBridge bus with SQS queues and DLQs, and per-service Pod Identity roles.
+
+App changes so the services can use them:
+- TLS and Secrets Manager credentials, both off by default.
+- A Helm hook that bootstraps the payments database.
+
+Scripts for rebuilding and tearing down the environment. **Nothing has been applied**; the plan is saved, not run.
+
+**How:**
+- **`enable_eks` switch** (default `false`):
+  - `module.eks` and `module.karpenter` (plus the Karpenter Helm release and manifests) now use `count`.
+  - The same switch controls the NAT gateway (`enable_nat = var.enable_eks`), the Pod Identity associations, and the database ingress rules from the node SG.
+  - Why not `-target`: the new resources reference the cluster, so `-target` would have pulled EKS back into the plan.
+  - State had no EKS resources left, so no `moved` blocks were needed.
+  - With EKS off, the `alekc/kubectl` provider gets a placeholder host, because it refuses an empty one even when unused.
+- **`ecr.tf`:** `orders-svc`, `payments-svc`, `notify-svc`. Immutable tags, scan on push, lifecycle keeps the last 10 images, `force_delete` (dev).
+- **`data_stores.tf`:**
+  - **RDS PostgreSQL 16 `db.t4g.micro`:**
+    - 20 GiB gp3, single-AZ, encrypted, not public, 1-day backups.
+    - `manage_master_user_password`, so the password is in Secrets Manager and never in Terraform.
+    - `deletion_protection = false` and `skip_final_snapshot = true` (dev).
+  - **ElastiCache Redis 7.1 `cache.t3.micro`:**
+    - A 1-node replication group, transit encryption `required`, at-rest encryption.
+    - An **AUTH token** from `random_password` (32 alphanumeric characters), stored in Secrets Manager `eks-platform-dev/redis-auth` as `{auth_token, host, port}`.
+    - `auth_token_update_strategy = "ROTATE"`.
+  - **Placement and access:**
+    - Both are in the **database subnets**, which are private and whose route table has only the local route.
+    - Their SGs allow 5432 / 6379 **only from the EKS node SG** (every pod uses it, including on Karpenter nodes), and have no egress rules.
+- **`messaging.tf`:**
+  - `orders-bus`; `payments-q`, `notify-q`, `orders-status-q`, each with a `-dlq` (`maxReceiveCount 3`, 14-day DLQ retention). SSE-SQS on all 6 queues.
+  - Rules `order-created` and `payment-result` with the same patterns as the LocalStack script.
+  - Queue policies allow `sqs:SendMessage` only from the one rule that targets that queue (`aws:SourceArn`), and deny non-TLS access.
+  - Each DLQ accepts dead letters only from its source queue.
+- **`pod_identity.tf`:** one role per service. The trust is `pods.eks.amazonaws.com`, limited to this account and the dev cluster ARN.
+
+  | Role | Permissions |
+  |---|---|
+  | orders-svc | `events:PutEvents` on the bus; consume `orders-status-q`; `GetSecretValue` on the RDS secret and the Redis secret |
+  | payments-svc | consume `payments-q`; `PutEvents` + `DescribeEventBus` (its `/readyz` uses it); `GetSecretValue` on the RDS secret |
+  | notify-svc | consume `notify-q`; `GetSecretValue` on the Redis secret (its dedupe store is Redis) |
+
+  - "Consume" means `GetQueueUrl`, `GetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`.
+  - With `enable_eks = true`, associations bind each role to `apps/<svc>-svc`, and `apps/payments-svc-db-bootstrap` to the payments role.
+- **App TLS + secrets** (`app/connections.py` in each service; all off by default, so Compose and kind are unchanged):
+  - **Postgres:** `DB_SSL_MODE` = `disable` / `require` (asyncpg `ssl="require"`) / `verify-full` (`DB_SSL_ROOT_CERT`). `DATABASE_SECRET_ARN` fills the credentials into `DATABASE_URL` from the RDS secret. orders-svc's Alembic `env.py` uses the same settings.
+  - **Redis:** `REDIS_TLS=true` switches to `rediss://`; `REDIS_AUTH_SECRET_ARN` makes the secret's `auth_token` the Redis password. Secrets are read once at startup with boto3.
+- **Database bootstrap hook** (`dbBootstrap` in the chart; enabled for payments):
+  - A **pre-install/pre-upgrade** Job that runs `python -m app.bootstrap_db`.
+  - It runs under its own hook ServiceAccount `payments-svc-db-bootstrap`, created first (weight -10).
+  - Config is inline env, because the release's ConfigMap doesn't exist yet during pre-install. Same securityContext and resources as the app.
+  - The script creates the role named in `DATABASE_URL` or re-syncs its password, then `GRANT <role> TO CURRENT_USER` (RDS's master user isn't a superuser), then `CREATE DATABASE … OWNER` and `REVOKE ALL … FROM PUBLIC`, only if missing.
+  - Postgres quotes everything via `format('%I'/'%L')`, and the password is never logged.
+  - **kind:** payments-svc now uses its own `payments_app` role. `up.sh` builds `database-url` and `admin-database-url`, and the Postgres init SQL that created `payments` was removed, since the hook does it now.
+- **`scripts/up.sh`:** writes `enable_eks = true` to a git-ignored `eks.auto.tfvars` (so later plain plans keep the cluster), then:
+  1. `apply -target=module.vpc -target=module.eks` (NAT + cluster + nodes);
+  2. a full `apply` (Karpenter, data stores, the rest);
+  3. `update-kubeconfig` and `kubectl get nodes`.
+  - It takes **two applies** because the kubectl provider (used by Karpenter's manifests) can't be configured until the cluster endpoint is known.
+- **`scripts/down.sh`:**
+  - Collects every top-level resource and module in state **except `module.vpc` and data sources**, and runs `terraform destroy -target=…` on them. The state bucket is in its own stack and is never touched.
+  - Then removes `eks.auto.tfvars` and runs `apply -target=module.vpc` to turn NAT off.
+
+**Verified:**
+- **Tests:** orders-svc **54 passed** (+17: TLS modes, URL/credential handling, rediss client, startup wiring); payments-svc **30 passed** (+12: bootstrap logic incl. idempotency and quoting, TLS, secrets); notify-svc **27 passed** (+6).
+  - The first payments run had 1 failing test, a bug in the test: patching `asyncio.sleep` with a lambda that calls `asyncio.sleep` recursed. Fixed.
+- **Bootstrap against real Postgres** (the Compose Postgres container, started briefly, then stopped again):
+  - Run 1 created the role and database. Run 2 only re-synced the password, i.e. idempotent.
+  - The new role logs in and owns its database, and `PUBLIC` has no privileges (`{role=CTc/role}`).
+  - `DB_SSL_MODE=require` against this non-TLS server was refused with "rejected SSL upgrade", so the toggle really reaches asyncpg.
+  - The test database and role were dropped afterwards.
+- **Chart:** `charts/microservice/check.sh`: ALL CHECKS PASSED.
+  - Lint 6/6 and render assertions 3/3, now including the hook: types, weights, its ServiceAccount, inline config, secrets only via `secretKeyRef`.
+  - Negative tests 12/12, including the 2 new `dbBootstrap` ones.
+- **Terraform:** `fmt` clean and `validate` OK.
+  - **`plan` (enable_eks = false): 38 to add, 0 to change, 0 to destroy.** `module.vpc` shows no changes. There are no `module.eks`/`module.karpenter`/Helm/kubectl resources, no Pod Identity associations, and no SG ingress rules in the plan.
+  - **Rebuild step 1 plan** (`-var enable_eks=true -target=module.vpc -target=module.eks`): 40 to add (EKS + NAT gateway, EIP, NAT route), exit 0.
+- **Free plan check:**
+  - EC2 API `free-tier-eligible` lists m7i-flex.large and c7i-flex.large, among others.
+  - [AWS's free database page](https://aws.amazon.com/free/database/) lists RDS db.t3.micro / db.t4g.micro for PostgreSQL.
+  - For ElastiCache, AWS publishes no Free plan node list; cache.t3.micro is the type it has documented as free-tier ([ElastiCache pricing](https://www.aws.amazon.com/elasticache/pricing/)). It's the one class that could still be rejected at apply time.
+  - Account: Free plan ACTIVE, **$130.74 credits, expires 2026-12-13**.
+
+**Cost** (us-east-1 on-demand prices from the AWS Pricing API, 730 h/month):
+
+| Resource | $/hour | $/day |
+|---|---|---|
+| RDS db.t4g.micro | 0.0160 | 0.384 |
+| RDS 20 GiB gp3 ($0.115/GB-mo) | 0.0032 | 0.076 |
+| Secrets Manager: RDS + Redis secrets ($0.40/mo each) | 0.0011 | 0.026 |
+| ElastiCache cache.t3.micro | 0.0170 | 0.408 |
+| ECR, EventBridge, SQS, IAM, SGs (idle) | ~0 | ~0 |
+| **Subtotal: what this plan creates (enable_eks = false)** | **0.0372** | **0.894** (~$27/mo) |
+| EKS control plane | 0.1000 | 2.400 |
+| 2 × m7i-flex.large system nodes ($0.09576 each) | 0.1915 | 4.596 |
+| Node root volumes, 2 × 20 GiB gp3 (assumed AMI default; $0.08/GB-mo) | 0.0044 | 0.105 |
+| NAT gateway | 0.0450 | 1.080 |
+| NAT public IPv4 | 0.0050 | 0.120 |
+| KMS key for EKS secrets ($1/mo) | 0.0014 | 0.033 |
+| **Subtotal: EKS side (enable_eks = true)** | **0.3473** | **8.335** |
+| **Full stack** | **0.3845** | **9.23** (~$281/mo) |
+
+- **Usage-based on top:**
+  - NAT data $0.045/GB; control-plane logs $0.50/GB ingested.
+  - SQS $0.40/M requests after 1M/month: 6 long-polling pods are about 52k requests/day, about $0.02/day.
+  - EventBridge $1/M events; ECR $0.10/GB-month.
+  - Each extra Karpenter node: m7i-flex.large $0.0958/h, c7i-flex.large $0.0848/h.
+- **Budget:** the full stack uses up the $130.74 credits in about **14 days**, before the Free plan ends on 2026-12-13. The $20 `monthly-cost-guard` budget includes credits, so it won't alert while credits cover the spend.
+
+**Notes / next:**
+- **Apply:** `terraform apply` of the saved plan (38 resources, about $0.89/day) once approved; for EKS, `scripts/up.sh`.
+- **Deploy to EKS:** push images to ECR and add EKS values. ECR image URLs and the secret ARNs contain the account ID, so they need an untracked values file or `--set`. Values to set: `DB_SSL_MODE=require`, `DATABASE_SECRET_ARN`, `REDIS_TLS=true`, `REDIS_AUTH_SECRET_ARN`, and for payments `dbBootstrap.env BOOTSTRAP_ADMIN_SECRET_ARN`.
+- **Database users:** orders-svc and payments-svc's bootstrap use the RDS master user. Per-service database users for orders are next.
+- **Token in state:** the Redis AUTH token is in Terraform state, which is in the encrypted, versioned, private state bucket. Rotate it with `terraform apply -replace=random_password.redis_auth`; `ROTATE` keeps the old token valid in the meantime.

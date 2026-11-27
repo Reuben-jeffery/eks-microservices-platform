@@ -1,14 +1,23 @@
 locals {
   name = "eks-platform-dev"
+
+  # The cluster's name is fixed, so things that only need the name (IAM trust
+  # conditions) don't depend on the cluster existing.
+  cluster_name = local.name
 }
+
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
 
 module "vpc" {
   source = "../../modules/vpc"
 
-  name       = local.name
-  cidr       = "10.0.0.0/16"
-  azs        = ["us-east-1a", "us-east-1b", "us-east-1c"]
-  enable_nat = false # NAT gateway + EIP cost ~$36.50/month; off while EKS is torn down. Set true before re-creating EKS (nodes need egress).
+  name = local.name
+  cidr = "10.0.0.0/16"
+  azs  = ["us-east-1a", "us-east-1b", "us-east-1c"]
+  # NAT gateway + EIP cost ~$36.50/month and only the EKS nodes need it (image
+  # pulls, AWS APIs), so it follows enable_eks: off while the cluster is torn down.
+  enable_nat = var.enable_eks
 }
 
 data "aws_iam_user" "jeff_admin" {
@@ -17,6 +26,7 @@ data "aws_iam_user" "jeff_admin" {
 
 module "eks" {
   source = "../../modules/eks"
+  count  = var.enable_eks ? 1 : 0 # see variables.tf
 
   name               = local.name
   kubernetes_version = "1.37"

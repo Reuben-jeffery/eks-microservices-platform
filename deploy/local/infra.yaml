@@ -8,16 +8,8 @@ metadata:
   name: infra
 ---
 # ---------------------------------------------------------------- Postgres
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: postgres-init
-  namespace: infra
-data:
-  # Runs only when the data directory is empty (first start).
-  10-payments-db.sql: |
-    CREATE DATABASE payments;
----
+# The payments database + role are created by payments-svc's Helm hook Job
+# (dbBootstrap), not here.
 apiVersion: v1
 kind: Service
 metadata:
@@ -75,12 +67,9 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: data, mountPath: /var/lib/postgresql/data}
-            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
             - {name: run, mountPath: /var/run/postgresql}
             - {name: tmp, mountPath: /tmp}
       volumes:
-        - name: init
-          configMap: {name: postgres-init}
         - name: run
           emptyDir: {}
         - name: tmp

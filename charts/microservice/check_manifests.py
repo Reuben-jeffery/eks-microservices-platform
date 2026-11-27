@@ -17,7 +17,9 @@ CREDENTIAL_URL = re.compile(r"://[^/\s:@]*:[^/\s@]+@")  # scheme://user:pass@hos
 
 svc = sys.argv[1]
 docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
-by_kind = {d["kind"]: d for d in docs}
+HOOK = "helm.sh/hook"
+hooks = [d for d in docs if HOOK in (d["metadata"].get("annotations") or {})]
+by_kind = {d["kind"]: d for d in docs if d not in hooks}
 errors: list[str] = []
 
 
@@ -106,6 +108,34 @@ if svc == "orders":
         check(init["migrate"].get("env") == app.get("env"), "init container env differs from the app's")
 else:
     check(not spec.get("initContainers"), f"{svc} should have no init containers")
+
+# Database bootstrap hook (payments only): Job + its own SA, both hooks that
+# run before install/upgrade, SA first; same lockdown as the app; no literals
+# for secret vars; config inline (the ConfigMap doesn't exist yet).
+if svc == "payments":
+    job = next((d for d in hooks if d["kind"] == "Job"), None)
+    hook_sa = next((d for d in hooks if d["kind"] == "ServiceAccount"), None)
+    check(job is not None and hook_sa is not None, "payments: missing db-bootstrap Job or its ServiceAccount hook")
+    if job and hook_sa:
+        ja, sa_a = job["metadata"]["annotations"], hook_sa["metadata"]["annotations"]
+        check(ja[HOOK] == "pre-install,pre-upgrade" == sa_a[HOOK], "bootstrap hooks must be pre-install,pre-upgrade")
+        check(int(sa_a["helm.sh/hook-weight"]) < int(ja["helm.sh/hook-weight"]), "bootstrap SA must be created before the Job")
+        check("before-hook-creation" in ja["helm.sh/hook-delete-policy"], "bootstrap Job not replaced on re-run")
+        jspec = job["spec"]["template"]["spec"]
+        jc = jspec["containers"][0]
+        check(jspec["serviceAccountName"] == hook_sa["metadata"]["name"] == "payments-svc-db-bootstrap", "bootstrap Job SA name")
+        check(jspec["restartPolicy"] == "Never" and jspec.get("automountServiceAccountToken") is False, "bootstrap pod spec")
+        check(jc["command"] == ["python", "-m", "app.bootstrap_db"], "bootstrap command")
+        check(jspec["securityContext"] == psc and jc["securityContext"] == app["securityContext"], "bootstrap security context differs from the app's")
+        check(jc["resources"] == app["resources"], "bootstrap resources differ from the app's")
+        jenv = {e["name"]: e for e in jc["env"]}
+        check(not jc.get("envFrom"), "bootstrap Job must not depend on the release ConfigMap")
+        for key, value in cm["data"].items():
+            check(jenv.get(key, {}).get("value") == value, f"bootstrap Job missing inline config {key}")
+        for var in ("DATABASE_URL", "BOOTSTRAP_ADMIN_URL"):
+            check("secretKeyRef" in jenv.get(var, {}).get("valueFrom", {}), f"bootstrap {var} must come from a secretKeyRef")
+else:
+    check(not hooks, f"{svc} should have no hooks")
 
 if errors:
     sys.exit("\n".join(f"    - {e}" for e in errors))

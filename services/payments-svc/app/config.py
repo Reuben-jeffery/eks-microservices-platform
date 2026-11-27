@@ -1,5 +1,7 @@
 from functools import lru_cache
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +13,11 @@ class Settings(BaseSettings):
 
     # Required
     database_url: str = Field(description="SQLAlchemy async URL for the payments database")
+
+    # TLS + Secrets Manager (see app/connections.py). Off by default for local runs.
+    db_ssl_mode: Literal["disable", "require", "verify-full"] = "disable"
+    db_ssl_root_cert: str | None = None
+    database_secret_arn: str | None = None  # fills DATABASE_URL credentials from this secret
 
     # AWS / LocalStack. Leave AWS_ENDPOINT_URL unset to talk to real AWS.
     aws_endpoint_url: str | None = None

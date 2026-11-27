@@ -104,3 +104,36 @@ def test_create_schema_takes_advisory_lock_on_postgres_only() -> None:
     executed.clear()
     asyncio.run(db.create_schema(Engine("sqlite")))
     assert executed == ["create_all"]
+
+
+# ------------------------------------------------------------------ TLS + Secrets Manager
+
+
+def test_ssl_mode_reaches_the_engine(monkeypatch) -> None:
+    from app import db
+    from app.connections import db_connect_args
+
+    captured = {}
+    monkeypatch.setattr(db, "create_async_engine", lambda url, **kw: captured.update(kw))
+
+    db.make_engine(Settings(database_url="postgresql+asyncpg://u:p@h/payments", db_ssl_mode="require"))
+    assert captured["connect_args"] == db_connect_args("require") == {"ssl": "require"}
+
+    db.make_engine(Settings(database_url="postgresql+asyncpg://u:p@h/payments"))
+    assert captured["connect_args"] == {}  # default: plain (Compose / kind)
+
+
+def test_database_credentials_from_secret() -> None:
+    from app.main import resolve_connection_settings
+
+    cfg = Settings(database_url="postgresql+asyncpg://placeholder@db:5432/payments", database_secret_arn="arn:rds")
+    out = resolve_connection_settings(cfg, fetch=lambda arn: {"username": "platform_admin", "password": "p@ss"})
+
+    assert out.database_url == "postgresql+asyncpg://platform_admin:p%40ss@db:5432/payments"
+
+
+def test_no_secret_arn_means_no_aws_call() -> None:
+    from app.main import resolve_connection_settings
+
+    cfg = Settings(database_url="postgresql+asyncpg://u:p@db/payments")
+    assert resolve_connection_settings(cfg, fetch=lambda arn: pytest.fail("fetched")) is cfg

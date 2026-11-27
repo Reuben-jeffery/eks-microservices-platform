@@ -4,9 +4,10 @@
 
 module "karpenter" {
   source  = "terraform-aws-modules/eks/aws//modules/karpenter"
+  count   = var.enable_eks ? 1 : 0
   version = "~> 21.0" # same constraint as modules/eks, so both resolve to the same release
 
-  cluster_name = module.eks.cluster_name
+  cluster_name = module.eks[0].cluster_name
 
   # The generated controller policy is ~6.2k characters, over IAM's 6,144 limit
   # for managed policies (CreatePolicy fails with LimitExceeded, which the
@@ -41,10 +42,12 @@ locals {
   # Karpenter 1.15.x is the line that supports Kubernetes 1.37
   # (https://karpenter.sh/docs/upgrading/compatibility/).
   karpenter_version = "1.15.3"
-  discovery_tag     = { "karpenter.sh/discovery" = module.eks.cluster_name }
+  discovery_tag     = { "karpenter.sh/discovery" = local.cluster_name }
 }
 
 resource "helm_release" "karpenter" {
+  count = var.enable_eks ? 1 : 0
+
   name       = "karpenter"
   namespace  = "kube-system"
   repository = "oci://public.ecr.aws/karpenter"
@@ -59,11 +62,11 @@ resource "helm_release" "karpenter" {
       role = "system"
     }
     serviceAccount = {
-      name = module.karpenter.service_account
+      name = module.karpenter[0].service_account
     }
     settings = {
-      clusterName       = module.eks.cluster_name
-      interruptionQueue = module.karpenter.queue_name
+      clusterName       = module.eks[0].cluster_name
+      interruptionQueue = module.karpenter[0].queue_name
     }
   })]
 }
@@ -73,6 +76,8 @@ resource "helm_release" "karpenter" {
 ################################################################################
 
 resource "kubectl_manifest" "karpenter_node_class" {
+  count = var.enable_eks ? 1 : 0
+
   yaml_body = yamlencode({
     apiVersion = "karpenter.k8s.aws/v1"
     kind       = "EC2NodeClass"
@@ -80,7 +85,7 @@ resource "kubectl_manifest" "karpenter_node_class" {
       name = "default"
     }
     spec = {
-      role = module.karpenter.node_iam_role_name
+      role = module.karpenter[0].node_iam_role_name
       amiSelectorTerms = [
         { alias = "al2023@latest" }
       ]
@@ -103,6 +108,8 @@ resource "kubectl_manifest" "karpenter_node_class" {
 }
 
 resource "kubectl_manifest" "karpenter_node_pool" {
+  count = var.enable_eks ? 1 : 0
+
   yaml_body = yamlencode({
     apiVersion = "karpenter.sh/v1"
     kind       = "NodePool"

@@ -91,3 +91,39 @@ def test_uvicorn_log_config_is_json_and_setup_is_idempotent(monkeypatch) -> None
     json_handlers = [h for h in root.handlers if isinstance(h.formatter, JsonFormatter)]
     assert len(json_handlers) == 1  # no duplicate lines
     assert logging.getLogger("uvicorn.error").propagate and not logging.getLogger("uvicorn.error").handlers
+
+
+# ------------------------------------------------------------------ TLS + Secrets Manager
+
+
+@pytest.mark.parametrize(
+    ("url", "tls", "secret", "expected"),
+    [
+        ("redis://:pw@redis:6379/1", False, None, "redis://:pw@redis:6379/1"),  # local default: unchanged
+        ("redis://redis:6379/1", True, None, "rediss://redis:6379/1"),
+        ("redis://master.cache:6379/1", True, {"auth_token": "t/k"}, "rediss://:t%2Fk@master.cache:6379/1"),
+    ],
+)
+def test_redis_url_resolution(url, tls, secret, expected) -> None:
+    from app.main import resolve_connection_settings
+
+    cfg = Settings(redis_url=url, redis_tls=tls, redis_auth_secret_arn="arn:redis" if secret else None)
+    out = resolve_connection_settings(cfg, fetch=(lambda arn: secret) if secret else (lambda arn: pytest.fail("fetched")))
+
+    assert out.redis_url == expected
+
+
+@pytest.mark.parametrize(("url", "ssl"), [("redis://r:6379/1", False), ("rediss://r:6379/1", True)])
+def test_redis_client_tls_follows_scheme(url, ssl) -> None:
+    from redis.asyncio.connection import SSLConnection
+
+    from app.main import default_redis_factory
+
+    client = default_redis_factory(Settings(redis_url=url))
+    assert (client.connection_pool.connection_class is SSLConnection) is ssl
+
+
+def test_tls_defaults_off(monkeypatch) -> None:
+    monkeypatch.setenv("REDIS_URL", "redis://cache:6379/1")
+    s = Settings()
+    assert (s.redis_tls, s.redis_auth_secret_arn) == (False, None)

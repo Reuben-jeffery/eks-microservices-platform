@@ -1,5 +1,7 @@
 from functools import lru_cache
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,6 +15,14 @@ class Settings(BaseSettings):
     # Required: no defaults, so a missing value fails fast at startup.
     database_url: str = Field(description="SQLAlchemy async URL, e.g. postgresql+asyncpg://user:pass@host:5432/db")
     redis_url: str = Field(description="Redis URL, e.g. redis://:pass@host:6379/0")
+
+    # TLS + Secrets Manager (see app/connections.py). Off by default, so local
+    # Compose / kind keep using plain connections with credentials in the URL.
+    db_ssl_mode: Literal["disable", "require", "verify-full"] = "disable"
+    db_ssl_root_cert: str | None = None
+    database_secret_arn: str | None = None
+    redis_tls: bool = False
+    redis_auth_secret_arn: str | None = None
 
     cache_ttl_seconds: int = Field(default=60, ge=1)
 

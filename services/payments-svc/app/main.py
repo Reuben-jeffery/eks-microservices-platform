@@ -13,6 +13,7 @@ from sqlalchemy import text
 from app import __version__
 from app.aws import AwsClients, make_aws_clients, resolve_queue_url
 from app.config import Settings, get_settings
+from app.connections import SecretFetcher, resolve_database_url, secrets_manager_fetcher
 from app.db import create_schema, make_engine, make_session_factory
 from app.models import Payment, PaymentStatus
 from app.processor import PaymentProcessor
@@ -34,15 +35,28 @@ class PaymentRead(BaseModel):
     event_published: bool
 
 
+def resolve_connection_settings(cfg: Settings, fetch: SecretFetcher | None = None) -> Settings:
+    """Fill DATABASE_URL credentials from Secrets Manager if DATABASE_SECRET_ARN is set.
+    Blocking (boto3): call via asyncio.to_thread. Never logs the URL."""
+    if not cfg.database_secret_arn:
+        return cfg
+    fetch = fetch or secrets_manager_fetcher(cfg.aws_region, cfg.aws_endpoint_url)
+    return cfg.model_copy(update={"database_url": resolve_database_url(cfg.database_url, cfg.database_secret_arn, fetch)})
+
+
 def create_app(
     settings: Settings | None = None,
     aws_factory: AwsFactory | None = None,
     rng: Callable[[], float] | None = None,
+    secret_fetcher: SecretFetcher | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = settings or get_settings()
         logging.basicConfig(level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        cfg = await asyncio.to_thread(resolve_connection_settings, cfg, secret_fetcher)
+        logger.info("connections: postgres ssl=%s%s", cfg.db_ssl_mode,
+                    " (credentials from Secrets Manager)" if cfg.database_secret_arn else "")
         engine = make_engine(cfg)
         await create_schema(engine)
         sessions = make_session_factory(engine)

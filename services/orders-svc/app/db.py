@@ -3,6 +3,7 @@ from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
+from app.connections import db_connect_args
 
 
 class Base(DeclarativeBase):
@@ -19,6 +20,7 @@ def make_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,
+        connect_args=db_connect_args(settings.db_ssl_mode, settings.db_ssl_root_cert),
     )
 
 

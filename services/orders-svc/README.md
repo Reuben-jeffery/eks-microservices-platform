@@ -67,12 +67,18 @@ DATABASE_URL=... alembic upgrade head   # compose runs this as the one-shot `ord
 | `CONSUMER_ENABLED`, `POLL_WAIT_SECONDS`, `VISIBILITY_TIMEOUT_SECONDS` | no | `true`, `10`, `30` |
 | `OUTBOX_RELAY_ENABLED`, `OUTBOX_BATCH_SIZE`, `OUTBOX_POLL_INTERVAL_SECONDS`, `OUTBOX_MAX_BACKOFF_SECONDS` | no | `true`, `10`, `1.0`, `10` |
 | `DB_AUTO_CREATE_SCHEMA` | no | `false` (tests only; Alembic owns the schema) |
+| `DB_SSL_MODE` | no | `disable`. `require` = TLS (asyncpg `ssl="require"`, like libpq `sslmode=require`); `verify-full` also checks the cert against `DB_SSL_ROOT_CERT` |
+| `DATABASE_SECRET_ARN` | no | unset. Secrets Manager secret `{"username","password"}` (the RDS-managed one); its credentials replace those in `DATABASE_URL` |
+| `REDIS_TLS` | no | `false`. `true` switches `REDIS_URL` to `rediss://` (also implied by a `rediss://` URL) |
+| `REDIS_AUTH_SECRET_ARN` | no | unset. Secrets Manager secret `{"auth_token"}`; becomes the Redis password |
 
 If either required variable is missing, the service fails at startup.
 
+TLS and secrets are off by default, so Compose and kind work unchanged. On AWS, set `DB_SSL_MODE=require`, `DATABASE_SECRET_ARN`, `REDIS_TLS=true` and `REDIS_AUTH_SECRET_ARN`; the Pod Identity role allows reading exactly those two secrets. The Alembic migrations (`migrations/env.py`) use the same `DB_SSL_MODE` and `DATABASE_SECRET_ARN`.
+
 ## Tests
 
-The 37 tests run in the Dockerfile's `test` stage on Python 3.12. They use SQLite (aiosqlite), fakeredis and moto (SQS + EventBridge), so no services are needed:
+The 54 tests run in the Dockerfile's `test` stage on Python 3.12. They use SQLite (aiosqlite), fakeredis and moto (SQS + EventBridge), so no services are needed:
 
 ```bash
 docker build --target test -t orders-svc:test .

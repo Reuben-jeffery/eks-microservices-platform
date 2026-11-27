@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     # Required
     redis_url: str = Field(description="Redis URL for the dedupe store, e.g. redis://:pass@host:6379/1")
 
+    # TLS + Secrets Manager (see app/connections.py). Off by default for local runs.
+    redis_tls: bool = False
+    redis_auth_secret_arn: str | None = None
+
     # AWS / LocalStack. Leave AWS_ENDPOINT_URL unset to talk to real AWS.
     aws_endpoint_url: str | None = None
     aws_region: str = "us-east-1"

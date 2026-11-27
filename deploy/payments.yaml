@@ -19,7 +19,20 @@ config:
 secret:
   name: payments-svc-secrets
   env:
-    DATABASE_URL: database-url
+    DATABASE_URL: database-url   # the app's own role, e.g. payments_app -> database payments
+
+# Pre-install/pre-upgrade hook: create the payments role + database if missing
+# (app/bootstrap_db.py, idempotent). Admin access comes from the Secret's
+# admin-database-url (kind: the Postgres superuser). On EKS, point it at the
+# RDS endpoint without credentials and add, in the EKS values:
+#   dbBootstrap.env: [{name: BOOTSTRAP_ADMIN_SECRET_ARN, value: <RDS master secret ARN>}]
+# The Job runs as ServiceAccount payments-svc-db-bootstrap, which Terraform
+# binds to payments-svc's IAM role (read on that secret).
+dbBootstrap:
+  enabled: true
+  command: ["python", "-m", "app.bootstrap_db"]
+  secretEnv:
+    BOOTSTRAP_ADMIN_URL: admin-database-url
 
 resources:
   requests:

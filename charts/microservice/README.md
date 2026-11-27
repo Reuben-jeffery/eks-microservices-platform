@@ -20,6 +20,7 @@ helm upgrade --install orders-svc charts/microservice -n apps \
 | Topology spread | Across `topology.kubernetes.io/zone`, then across `kubernetes.io/hostname`. `ScheduleAnyway` makes it best effort, so a single-zone cluster still schedules |
 | Init container (optional) | `migration.command` runs with the same image, env and securityContext; orders-svc uses it for `alembic upgrade head` |
 | **PodDisruptionBudget** | `maxUnavailable: 1`, which never blocks a node drain, plus `unhealthyPodEvictionPolicy: AlwaysAllow` |
+| DB bootstrap hook (optional) | `dbBootstrap`: a **pre-install/pre-upgrade** Job that runs before the app, under its own ServiceAccount `<fullname>-db-bootstrap` (an earlier hook, weight -10). Its config is inline, because the release's ConfigMap doesn't exist yet; it gets the same securityContext and resources as the app. payments-svc uses it to create its database and role |
 | **Service** | ClusterIP, port 80 → named port `http` (8000) |
 | **ServiceAccount** | Per service, with `annotations` available for IRSA (EKS Pod Identity needs none) |
 | **ConfigMap** | `config:` map → loaded with `envFrom` |
@@ -60,5 +61,6 @@ charts/microservice/check.sh --server kind-eks-platform # + server-side dry run
    - Service selector and port;
    - config through the ConfigMap, and the secret env vars only through `secretKeyRef` (never in the ConfigMap, no `user:pass@` URLs);
    - the orders-svc migration init container.
-3. **Negative tests:** 9 bad value sets that must be rejected, plus 1 valid PDB switch that must be accepted.
+3. **Negative tests:** 11 bad value sets that must be rejected (including `dbBootstrap` without a command or without `secret.name`), plus 1 valid PDB switch that must be accepted.
+   - The render assertions also check the payments hook: hook types and weights, its ServiceAccount, the inline config, and secret vars only through `secretKeyRef`.
 4. **Optional:** `kubectl apply --dry-run=server`, which validates against the real API server and its admission controllers.

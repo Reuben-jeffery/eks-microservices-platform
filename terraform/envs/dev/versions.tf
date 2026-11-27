@@ -14,6 +14,10 @@ terraform {
       source  = "alekc/kubectl"
       version = "~> 3.0"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
   }
 }
 
@@ -34,9 +38,12 @@ provider "aws" {
 # credentials (AWS_PROFILE=Jeff-admin), which the EKS access entry maps to
 # cluster admin. Nothing long-lived is stored.
 locals {
-  k8s_host           = module.eks.cluster_endpoint
-  k8s_ca_certificate = base64decode(module.eks.cluster_certificate_authority_data)
-  k8s_exec_args      = ["eks", "get-token", "--cluster-name", module.eks.cluster_name, "--region", "us-east-1"]
+  # With enable_eks = false there is no cluster and no resource uses the
+  # helm/kubectl providers. alekc/kubectl still refuses an empty host at
+  # configure time, so give it a placeholder it never connects to.
+  k8s_host           = try(module.eks[0].cluster_endpoint, "https://eks-disabled.invalid")
+  k8s_ca_certificate = try(base64decode(module.eks[0].cluster_certificate_authority_data), "")
+  k8s_exec_args      = ["eks", "get-token", "--cluster-name", local.cluster_name, "--region", "us-east-1"]
 }
 
 provider "helm" {

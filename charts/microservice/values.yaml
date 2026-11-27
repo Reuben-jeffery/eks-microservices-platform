@@ -38,6 +38,25 @@ migration:
   enabled: false
   command: []             # e.g. ["alembic", "upgrade", "head"]
 
+# -- Database bootstrap: a Helm pre-install/pre-upgrade hook Job that runs
+# before the app (and before the release's own ConfigMap/ServiceAccount exist),
+# e.g. to create the service's database and role. Uses the app image, the same
+# securityContext and resources, `config` rendered inline as env, and the
+# secret.env refs. Must be idempotent: it runs on every install and upgrade.
+dbBootstrap:
+  enabled: false
+  command: []             # e.g. ["python", "-m", "app.bootstrap_db"]
+  # Extra env from secret.name, only for the Job (e.g. admin credentials):
+  secretEnv: {}           # ENV_VAR: secret-key, e.g. BOOTSTRAP_ADMIN_URL: admin-database-url
+  env: []                 # extra EnvVar objects, only for the Job
+  # The Job's own ServiceAccount, created as an earlier hook (weight -10).
+  # On EKS, give it a Pod Identity association (see terraform pod_identity.tf).
+  serviceAccount:
+    name: ""              # defaults to <fullname>-db-bootstrap
+    annotations: {}
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+
 service:
   type: ClusterIP
   port: 80

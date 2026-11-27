@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import __version__
 from app.config import Settings, get_settings
+from app.connections import SecretFetcher, resolve_database_url, resolve_redis_url, secrets_manager_fetcher
 from app.db import create_schema, make_engine, make_session_factory
 from app.events import AwsClients, OrderStatusConsumer, cache_key, make_aws_clients
 from app.models import Order, OrderStatus
@@ -46,10 +47,24 @@ def default_redis_factory(settings: Settings) -> Redis:
     )
 
 
+def resolve_connection_settings(cfg: Settings, fetch: SecretFetcher | None = None) -> Settings:
+    """Apply TLS toggles and fill credentials from Secrets Manager (if configured).
+    Blocking (boto3): call via asyncio.to_thread. Never logs the URLs."""
+    if cfg.database_secret_arn or cfg.redis_auth_secret_arn:
+        fetch = fetch or secrets_manager_fetcher(cfg.aws_region, cfg.aws_endpoint_url)
+    return cfg.model_copy(update={
+        "database_url": resolve_database_url(cfg.database_url, cfg.database_secret_arn, fetch),  # type: ignore[arg-type]
+        "redis_url": resolve_redis_url(
+            cfg.redis_url, tls=cfg.redis_tls, secret_arn=cfg.redis_auth_secret_arn, fetch=fetch  # type: ignore[arg-type]
+        ),
+    })
+
+
 def create_app(
     settings: Settings | None = None,
     redis_factory: RedisFactory | None = None,
     aws_factory: AwsFactory | None = None,
+    secret_fetcher: SecretFetcher | None = None,
 ) -> FastAPI:
     """App factory. Production runs `uvicorn --factory app.main:create_app`;
     tests pass their own settings, a fake Redis and moto-backed AWS clients."""
@@ -58,6 +73,13 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = settings or get_settings()
         logging.basicConfig(level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        cfg = await asyncio.to_thread(resolve_connection_settings, cfg, secret_fetcher)
+        logger.info(
+            "connections: postgres ssl=%s%s, redis tls=%s%s", cfg.db_ssl_mode,
+            " (credentials from Secrets Manager)" if cfg.database_secret_arn else "",
+            cfg.redis_tls or cfg.redis_url.startswith("rediss://"),
+            " (AUTH token from Secrets Manager)" if cfg.redis_auth_secret_arn else "",
+        )
         engine = make_engine(cfg)
         if cfg.db_auto_create_schema:  # tests only; Alembic owns the real schema
             await create_schema(engine)

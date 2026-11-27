@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 
 from app import __version__
 from app.config import Settings, get_settings
+from app.connections import SecretFetcher, resolve_redis_url, secrets_manager_fetcher
 from app.logging_json import setup_logging
 from app.notifier import Notifier
 
@@ -40,15 +41,29 @@ def default_sqs_factory(settings: Settings) -> Any:
     return boto3.client("sqs", endpoint_url=settings.aws_endpoint_url, config=cfg)
 
 
+def resolve_connection_settings(cfg: Settings, fetch: SecretFetcher | None = None) -> Settings:
+    """Apply REDIS_TLS and the AUTH token from Secrets Manager (if configured).
+    Blocking (boto3): call via asyncio.to_thread. Never logs the URL."""
+    if cfg.redis_auth_secret_arn:
+        fetch = fetch or secrets_manager_fetcher(cfg.aws_region, cfg.aws_endpoint_url)
+    url = resolve_redis_url(cfg.redis_url, tls=cfg.redis_tls, secret_arn=cfg.redis_auth_secret_arn, fetch=fetch)
+    return cfg.model_copy(update={"redis_url": url})
+
+
 def create_app(
     settings: Settings | None = None,
     redis_factory: RedisFactory | None = None,
     sqs_factory: SqsFactory | None = None,
+    secret_fetcher: SecretFetcher | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = settings or get_settings()
         setup_logging(cfg.log_level)
+        cfg = await asyncio.to_thread(resolve_connection_settings, cfg, secret_fetcher)
+        logger.info("connections: redis tls=%s%s", cfg.redis_url.startswith("rediss://"),
+                    " (AUTH token from Secrets Manager)" if cfg.redis_auth_secret_arn else "",
+                    extra={"event": "connections"})
         redis = (redis_factory or default_redis_factory)(cfg)
         sqs = (sqs_factory or default_sqs_factory)(cfg)
         queue_url = (await asyncio.to_thread(sqs.get_queue_url, QueueName=cfg.notify_queue_name))["QueueUrl"]

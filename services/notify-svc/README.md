@@ -57,6 +57,8 @@ docker compose logs --no-log-prefix notify-svc | jq -c 'select(.event=="notifica
 | Variable | Required | Default |
 |---|---|---|
 | `REDIS_URL` | yes | e.g. `redis://:pass@host:6379/1` |
+| `REDIS_TLS` | no | `false`. `true` switches `REDIS_URL` to `rediss://` (also implied by a `rediss://` URL) |
+| `REDIS_AUTH_SECRET_ARN` | no | unset. Secrets Manager secret `{"auth_token"}`; becomes the Redis password |
 | `AWS_ENDPOINT_URL` | no | unset (real AWS); `http://localstack:4566` locally |
 | `AWS_REGION` / `NOTIFY_QUEUE_NAME` | no | `us-east-1` / `notify-q` |
 | `CONSUMER_ENABLED`, `POLL_WAIT_SECONDS`, `POLL_MAX_MESSAGES`, `VISIBILITY_TIMEOUT_SECONDS` | no | `true`, `10`, `10`, `30` |
@@ -64,7 +66,7 @@ docker compose logs --no-log-prefix notify-svc | jq -c 'select(.event=="notifica
 | `CLAIM_TTL_SECONDS` | no | equal to `VISIBILITY_TIMEOUT_SECONDS` |
 | `READINESS_TIMEOUT_SECONDS`, `LOG_LEVEL` | no | `2.0`, `INFO` |
 
-If `REDIS_URL` is missing, the service fails at startup. In compose it uses Redis logical DB **1**, separate from the orders-svc cache in DB 0.
+If `REDIS_URL` is missing, the service fails at startup. TLS and the Secrets Manager token are off by default (Compose, kind); on AWS set `REDIS_TLS=true` and `REDIS_AUTH_SECRET_ARN`. In compose it uses Redis logical DB **1**, separate from the orders-svc cache in DB 0.
 
 ## Tests
 

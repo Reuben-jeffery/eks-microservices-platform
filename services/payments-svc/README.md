@@ -43,6 +43,25 @@ What happens when things go wrong:
 | `PAYMENT_PROCESSING_DELAY_SECONDS` | `0` (compose sets `2` so you can watch `PENDING`) |
 | `POLL_WAIT_SECONDS`, `POLL_MAX_MESSAGES`, `VISIBILITY_TIMEOUT_SECONDS` | `10`, `10`, `30` |
 | `CONSUMER_ENABLED` | `true` |
+| `DB_SSL_MODE` / `DB_SSL_ROOT_CERT` | `disable`. `require` = TLS; `verify-full` also checks the cert |
+| `DATABASE_SECRET_ARN` | unset. Secrets Manager secret `{"username","password"}`; fills the credentials in `DATABASE_URL` |
+
+## Database bootstrap (`python -m app.bootstrap_db`)
+
+Run by the Helm pre-install/pre-upgrade hook Job before the app starts. It is idempotent, so it runs safely on every install and upgrade:
+
+1. **Role:** creates the role named in `DATABASE_URL` (`LOGIN`, with that password) if missing; otherwise re-syncs its password.
+2. **Membership:** `GRANT <role> TO CURRENT_USER` if needed. RDS's master user is not a superuser and must be able to `SET ROLE` to the database owner.
+3. **Database:** `CREATE DATABASE <db> OWNER <role>` if missing, then `REVOKE ALL ... FROM PUBLIC`. An existing database is left as it is.
+
+Postgres itself quotes every identifier and the password (`format('%I')`, `format('%L')`), and the password is never logged.
+
+| Variable | Meaning |
+|---|---|
+| `DATABASE_URL` | the app's URL: what to create (role, password, database) |
+| `BOOTSTRAP_ADMIN_URL` | admin URL to a maintenance DB, e.g. `.../postgres` |
+| `BOOTSTRAP_ADMIN_SECRET_ARN` | optional: RDS master secret; fills the admin credentials (AWS) |
+| `BOOTSTRAP_CONNECT_ATTEMPTS` | `10` (the database may still be starting) |
 
 ## Tests
 
@@ -50,12 +69,14 @@ What happens when things go wrong:
 docker build --target test -t payments-svc:test .
 ```
 
-18 tests use moto (SQS + EventBridge, including real rule → queue delivery) and SQLite. They cover:
+30 tests use moto (SQS + EventBridge, including real rule → queue delivery) and SQLite. They cover:
 - success and failure paths, and the configurable success rate
 - duplicate delivery: charged once, published once
 - publish failure: the message is kept, and the retry reuses the same `payment_id`
 - poison messages
 - readiness
+- the database bootstrap: fresh run, re-run idempotency, admin = target role, foreign-owned database, password quoting, retry plus secret-based admin credentials
+- TLS mode reaches the engine; credentials from Secrets Manager
 - schema creation takes a Postgres advisory lock, so replicas starting together don't race on `CREATE TABLE` (seen on kind with 2 replicas)
 
 The image follows the same multi-stage pattern as `orders-svc` (no test dependencies, no pip, UID 10001, HEALTHCHECK).

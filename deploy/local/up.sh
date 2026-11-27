@@ -30,6 +30,9 @@ done
 set -a; # shellcheck disable=SC1091
 source "$ROOT/.env"; set +a
 : "${POSTGRES_USER:?}" "${POSTGRES_PASSWORD:?}" "${POSTGRES_DB:?}" "${REDIS_PASSWORD:?}"
+# payments-svc's own Postgres role (created by its Helm hook). Optional in .env;
+# otherwise derived from POSTGRES_PASSWORD, so re-runs keep the same value.
+PAYMENTS_DB_PASSWORD="${PAYMENTS_DB_PASSWORD:-$(printf '%s' "payments:${POSTGRES_PASSWORD}" | sha256sum | cut -c1-32)}"
 
 log "kind cluster ${CLUSTER}"
 if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
@@ -80,8 +83,8 @@ PG="postgres.${INFRA_NS}.svc.cluster.local:5432"
 RD="redis.${INFRA_NS}.svc.cluster.local:6379"
 printf 'database-url=postgresql+asyncpg://%s:%s@%s/%s\nredis-url=redis://:%s@%s/0\n' \
   "$POSTGRES_USER" "$POSTGRES_PASSWORD" "$PG" "$POSTGRES_DB" "$REDIS_PASSWORD" "$RD" | apply_secret "$APPS_NS" orders-svc-secrets
-printf 'database-url=postgresql+asyncpg://%s:%s@%s/payments\n' \
-  "$POSTGRES_USER" "$POSTGRES_PASSWORD" "$PG" | apply_secret "$APPS_NS" payments-svc-secrets
+printf 'database-url=postgresql+asyncpg://payments_app:%s@%s/payments\nadmin-database-url=postgresql+asyncpg://%s:%s@%s/postgres\n' \
+  "$PAYMENTS_DB_PASSWORD" "$PG" "$POSTGRES_USER" "$POSTGRES_PASSWORD" "$PG" | apply_secret "$APPS_NS" payments-svc-secrets
 printf 'redis-url=redis://:%s@%s/1\n' "$REDIS_PASSWORD" "$RD" | apply_secret "$APPS_NS" notify-svc-secrets
 
 log "helm releases"

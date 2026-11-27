@@ -28,7 +28,7 @@ echo "== helm template + assertions"
 for svc in "${SERVICES[@]}"; do
   rendered=$(helm template "$svc-svc" "$CHART" --namespace apps -f "$ROOT/deploy/$svc.yaml" -f "$ROOT/deploy/local/kind.yaml")
   if python3 "$CHART/check_manifests.py" "$svc" <<<"$rendered"; then
-    pass "$svc: probes, resources, non-root, zone spread, PDB, Service, SA, ConfigMap + Secret refs"
+    pass "$svc: probes, resources, non-root, zone spread, PDB, Service, SA, ConfigMap + Secret refs, hooks"
   else bad "$svc rendered manifests"; fi
 done
 
@@ -46,6 +46,8 @@ neg "unknown top-level key (typo)"            -f "$ROOT/deploy/orders.yaml" --se
 neg "invalid env var name in config"          -f "$ROOT/deploy/orders.yaml" --set 'config.bad-name=x'
 neg "migration enabled without command"       -f "$ROOT/deploy/payments.yaml" --set migration.enabled=true
 neg "probe path without leading slash"        -f "$ROOT/deploy/orders.yaml" --set livenessProbe.httpGet.path=healthz
+neg "dbBootstrap enabled without command"     -f "$ROOT/deploy/orders.yaml" --set dbBootstrap.enabled=true
+neg "dbBootstrap.secretEnv without secret.name" -f "$ROOT/deploy/payments.yaml" --set secret.name= --set secret.env=null
 if helm template t "$CHART" -f "$ROOT/deploy/orders.yaml" --set podDisruptionBudget.maxUnavailable=null --set podDisruptionBudget.minAvailable=1 2>/dev/null | grep -q 'minAvailable: 1'; then
   pass "accepted: switch PDB to minAvailable (maxUnavailable=null)"
 else bad "switch PDB to minAvailable"; fi

@@ -82,3 +82,7 @@ env:
   {{- end }}
 {{- end }}
 {{- end }}
+
+{{- define "microservice.dbBootstrapServiceAccountName" -}}
+{{- default (printf "%s-db-bootstrap" (include "microservice.fullname" .)) .Values.dbBootstrap.serviceAccount.name | trunc 63 | trimSuffix "-" }}
+{{- end }}
