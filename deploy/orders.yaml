@@ -1,0 +1,38 @@
+# orders-svc: order API + transactional outbox relay + orders-status-q consumer.
+#   helm install orders-svc charts/microservice -f deploy/orders.yaml [-f deploy/local/kind.yaml]
+nameOverride: orders-svc
+
+image:
+  repository: orders-svc
+
+replicaCount: 2
+
+# Alembic migrations before the app starts. env.py takes a Postgres advisory
+# lock, so the 2 replicas' init containers run them one at a time.
+migration:
+  enabled: true
+  command: ["alembic", "upgrade", "head"]
+
+config:
+  AWS_REGION: us-east-1
+  EVENT_BUS_NAME: orders-bus
+  ORDERS_STATUS_QUEUE_NAME: orders-status-q
+  CACHE_TTL_SECONDS: "60"
+  OUTBOX_BATCH_SIZE: "10"
+  OUTBOX_POLL_INTERVAL_SECONDS: "1.0"
+  LOG_LEVEL: INFO
+
+# Keys in the existing Secret (never in git; see deploy/local/up.sh).
+secret:
+  name: orders-svc-secrets
+  env:
+    DATABASE_URL: database-url
+    REDIS_URL: redis-url
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi

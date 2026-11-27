@@ -1,0 +1,17 @@
+# Local multi-"zone" cluster: 1 control plane + 3 workers, each labelled with
+# its own topology.kubernetes.io/zone, so topologySpreadConstraints behave
+# like they would across EKS availability zones.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: eks-platform
+nodes:
+  - role: control-plane
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: zone-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: zone-b
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: zone-c

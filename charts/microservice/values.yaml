@@ -1,0 +1,125 @@
+# Defaults for one FastAPI microservice. Each service overrides what it needs
+# in deploy/<service>.yaml; environment specifics go in another -f file
+# (for example deploy/local/kind.yaml).
+
+# -- Overrides the chart name in resource names and labels (e.g. "orders-svc").
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 2
+
+image:
+  repository: ""          # required
+  tag: ""                 # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# -- Port uvicorn listens on inside the container (the images read $PORT).
+containerPort: 8000
+
+# -- Non-secret configuration, rendered into a ConfigMap and loaded with envFrom.
+# Keys are environment variable names.
+config: {}
+
+# -- Secrets are NOT created by this chart. Point at an existing Secret
+# (created by kubectl, External Secrets, Sealed Secrets, ...) and map
+# environment variable names to keys in it.
+secret:
+  name: ""                # existing Secret name; empty = no secret env vars
+  env: {}                 # ENV_VAR: secret-key, e.g. DATABASE_URL: database-url
+
+# -- Extra plain env entries (full EnvVar objects), applied after config and secrets.
+extraEnv: []
+
+# -- Run a one-off command (e.g. database migrations) as an init container,
+# with the same image, env and securityContext as the app.
+migration:
+  enabled: false
+  command: []             # e.g. ["alembic", "upgrade", "head"]
+
+service:
+  type: ClusterIP
+  port: 80
+
+serviceAccount:
+  create: true
+  name: ""                # defaults to the fullname
+  annotations: {}         # e.g. for IRSA; EKS Pod Identity needs none
+  # The apps don't call the Kubernetes API, so don't mount a token.
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+# The images run as UID/GID 10001 (see each Dockerfile).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# Liveness: is the process alive? (/healthz never checks dependencies, so a
+# database outage doesn't restart every pod.)
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+# Readiness: can it serve? (/readyz checks the service's dependencies and
+# returns 503 if one is down, which takes the pod out of the Service.)
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 3
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# -- Spread replicas across zones (and nodes). ScheduleAnyway = best effort,
+# so a single-zone cluster still schedules. The chart adds the labelSelector.
+topologySpread:
+  enabled: true
+  constraints:
+    - topologyKey: topology.kubernetes.io/zone
+      maxSkew: 1
+      whenUnsatisfiable: ScheduleAnyway
+    - topologyKey: kubernetes.io/hostname
+      maxSkew: 1
+      whenUnsatisfiable: ScheduleAnyway
+
+# -- Set exactly one of minAvailable / maxUnavailable. To switch to minAvailable
+# in a values file, also set `maxUnavailable: null` (Helm merges maps).
+# maxUnavailable: 1 never blocks a node drain, even with 1 replica.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+  # minAvailable: 1
+
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

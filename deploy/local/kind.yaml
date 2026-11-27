@@ -1,0 +1,14 @@
+# Overlay for the local kind cluster (deploy/local/up.sh). Apply after the
+# service file:  -f deploy/<service>.yaml -f deploy/local/kind.yaml
+image:
+  tag: local              # images built by docker compose, loaded with `kind load`
+  pullPolicy: IfNotPresent
+
+config:
+  # LocalStack in the infra namespace. On EKS, leave AWS_ENDPOINT_URL unset
+  # and get credentials from EKS Pod Identity instead of these values.
+  AWS_ENDPOINT_URL: http://localstack.infra.svc.cluster.local:4566
+  AWS_DEFAULT_REGION: us-east-1
+  # LocalStack's documented dummy credentials, not secrets.
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test

@@ -1,0 +1,30 @@
+# payments-svc: consumes OrderCreated from payments-q, simulates the payment,
+# publishes PaymentSucceeded | PaymentFailed.
+#   helm install payments-svc charts/microservice -f deploy/payments.yaml [-f deploy/local/kind.yaml]
+nameOverride: payments-svc
+
+image:
+  repository: payments-svc
+
+replicaCount: 2
+
+config:
+  AWS_REGION: us-east-1
+  EVENT_BUS_NAME: orders-bus
+  PAYMENTS_QUEUE_NAME: payments-q
+  PAYMENT_SUCCESS_RATE: "0.9"
+  PAYMENT_PROCESSING_DELAY_SECONDS: "2"
+  LOG_LEVEL: INFO
+
+secret:
+  name: payments-svc-secrets
+  env:
+    DATABASE_URL: database-url
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi

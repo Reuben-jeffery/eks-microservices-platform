@@ -61,3 +61,46 @@ def test_settings_reject_invalid_success_rate(monkeypatch) -> None:
 
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_create_schema_takes_advisory_lock_on_postgres_only() -> None:
+    """Replicas starting together must not race on CREATE TYPE (seen on kind)."""
+    import asyncio
+
+    from app import db
+
+    executed: list[str] = []
+
+    class Conn:
+        def __init__(self, dialect: str) -> None:
+            self.dialect = type("D", (), {"name": dialect})()
+
+        async def execute(self, stmt, params=None):
+            executed.append(f"{stmt} {params}")
+
+        async def run_sync(self, fn):
+            executed.append("create_all")
+
+    class Begin:
+        def __init__(self, dialect: str) -> None:
+            self.conn = Conn(dialect)
+
+        async def __aenter__(self):
+            return self.conn
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class Engine:
+        def __init__(self, dialect: str) -> None:
+            self.dialect = dialect
+
+        def begin(self):
+            return Begin(self.dialect)
+
+    asyncio.run(db.create_schema(Engine("postgresql")))
+    assert executed == [f"SELECT pg_advisory_xact_lock(:key) {{'key': {db.SCHEMA_LOCK_KEY}}}", "create_all"]
+
+    executed.clear()
+    asyncio.run(db.create_schema(Engine("sqlite")))
+    assert executed == ["create_all"]

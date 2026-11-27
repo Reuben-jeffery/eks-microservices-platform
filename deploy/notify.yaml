@@ -1,0 +1,27 @@
+# notify-svc: consumes notify-q and sends one notification per event id.
+#   helm install notify-svc charts/microservice -f deploy/notify.yaml [-f deploy/local/kind.yaml]
+nameOverride: notify-svc
+
+image:
+  repository: notify-svc
+
+replicaCount: 2
+
+config:
+  AWS_REGION: us-east-1
+  NOTIFY_QUEUE_NAME: notify-q
+  DEDUPE_TTL_SECONDS: "86400"
+  LOG_LEVEL: INFO
+
+secret:
+  name: notify-svc-secrets
+  env:
+    REDIS_URL: redis-url
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 96Mi
+  limits:
+    cpu: 250m
+    memory: 192Mi

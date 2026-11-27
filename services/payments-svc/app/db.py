@@ -1,3 +1,4 @@
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import StaticPool
@@ -22,6 +23,16 @@ def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+# Arbitrary app-wide key for pg_advisory_xact_lock (orders-svc's Alembic uses 727001).
+SCHEMA_LOCK_KEY = 727002
+
+
 async def create_schema(engine: AsyncEngine) -> None:
+    """Create missing tables/types. Several replicas start at once (Kubernetes),
+    and concurrent create_all on an empty database races on CREATE TYPE
+    ("duplicate key ... pg_type_typname_nsp_index"). A transaction-scoped
+    advisory lock makes them run one at a time; the lock is released at COMMIT."""
     async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_LOCK_KEY})
         await conn.run_sync(Base.metadata.create_all)

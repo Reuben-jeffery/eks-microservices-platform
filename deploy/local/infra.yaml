@@ -1,0 +1,234 @@
+# Dev-only backing services for the kind cluster, in the `infra` namespace.
+# On EKS these are replaced by Aurora (Postgres), ElastiCache (Redis), and
+# real SQS + EventBridge. Secrets `postgres` and `redis` are created by up.sh
+# from .env; the LocalStack init script ConfigMap too (from localstack/init).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infra
+---
+# ---------------------------------------------------------------- Postgres
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: infra
+data:
+  # Runs only when the data directory is empty (first start).
+  10-payments-db.sql: |
+    CREATE DATABASE payments;
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: infra
+spec:
+  selector: {app: postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: infra
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999      # the postgres user in the official image
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: postgres:16
+          envFrom:
+            - secretRef: {name: postgres}   # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+          env:
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: init
+          configMap: {name: postgres-init}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}
+---
+# ---------------------------------------------------------------- Redis
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: infra
+spec:
+  selector: {app: redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: infra
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: redis}
+  template:
+    metadata:
+      labels: {app: redis}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999      # the redis user in the official image
+        runAsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis
+          image: redis:7
+          command: ["sh", "-c", "exec redis-server --requirepass \"$REDIS_PASSWORD\" --appendonly no --save ''"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: redis, key: password}
+            - name: REDISCLI_AUTH      # lets the probe authenticate without -a
+              valueFrom:
+                secretKeyRef: {name: redis, key: password}
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+# ---------------------------------------------------------------- LocalStack (SQS + EventBridge)
+apiVersion: v1
+kind: Service
+metadata:
+  name: localstack
+  namespace: infra
+spec:
+  selector: {app: localstack}
+  ports:
+    - {name: edge, port: 4566, targetPort: edge}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: localstack
+  namespace: infra
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: localstack}
+  template:
+    metadata:
+      labels: {app: localstack}
+    spec:
+      # LocalStack's image runs as root and writes to its filesystem; it's a
+      # dev-only stand-in for AWS, so it gets no hardening beyond the basics.
+      containers:
+        - name: localstack
+          image: localstack/localstack:4.14.0   # last release that runs without an auth token
+          env:
+            - {name: SERVICES, value: "sqs,events"}
+            - {name: AWS_DEFAULT_REGION, value: us-east-1}
+            # Queue URLs: http://localstack.infra.svc.cluster.local:4566/queue/<region>/<account>/<name>
+            - {name: LOCALSTACK_HOST, value: "localstack.infra.svc.cluster.local:4566"}
+            - {name: SQS_ENDPOINT_STRATEGY, value: path}
+          ports:
+            - {name: edge, containerPort: 4566}
+          # Ready only once the init script (bus, queues, DLQs, rules) succeeded.
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - |
+                  import json, sys, urllib.request
+                  d = json.load(urllib.request.urlopen("http://localhost:4566/_localstack/init/ready", timeout=2))
+                  sys.exit(0 if d.get("completed") and all(s.get("state") == "SUCCESSFUL" for s in d.get("scripts", [])) else 1)
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /_localstack/health, port: edge}
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 384Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            # Mount the one file (subPath), not the whole ConfigMap: a
+            # directory mount also contains ..data/<file>, and LocalStack
+            # would run the script twice.
+            - name: init
+              mountPath: /etc/localstack/init/ready.d/01-orders-messaging.sh
+              subPath: 01-orders-messaging.sh
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: localstack-init
+            defaultMode: 0755

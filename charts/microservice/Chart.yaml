@@ -1,0 +1,12 @@
+apiVersion: v2
+name: microservice
+description: >-
+  One reusable chart for the platform's FastAPI services (orders-svc,
+  payments-svc, notify-svc). Each service supplies its own values file
+  under deploy/.
+type: application
+version: 0.1.0      # chart version
+appVersion: "0.1.0" # default image tag when image.tag is unset
+keywords: [fastapi, microservice]
+sources:
+  - https://github.com/Reuben-jeffery/eks-microservices-platform

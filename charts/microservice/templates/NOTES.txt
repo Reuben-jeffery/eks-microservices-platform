@@ -1,0 +1,9 @@
+{{ include "microservice.fullname" . }} ({{ include "microservice.image" . }}) installed in namespace {{ .Release.Namespace }}.
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "microservice.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "microservice.fullname" . }} 8080:{{ .Values.service.port }}
+  curl -s http://127.0.0.1:8080/readyz
+{{- if and .Values.secret.env (not .Values.secret.name) }}
+
+WARNING: secret.env is set but secret.name is empty.
+{{- end }}

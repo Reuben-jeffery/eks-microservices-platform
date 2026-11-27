@@ -688,3 +688,71 @@ It's built with FastAPI on Python 3.12 using the same multi-stage Dockerfile pat
 **How:** documentation only, with no code changes. The event-flow comment at the top of `docker-compose.yml` was rewritten as numbered steps.
 
 **Verified:** `docker compose config -q` passes. Every fact in the README was checked against the code: ports, test counts (37 / 17 / 21), Terraform versions, subnets, NodePool settings, and the current state (VPC only, NAT off). It contains no account ID, email address or IP.
+
+## 2026-11-27 — Helm chart for all services + local kind cluster
+
+**What:**
+- **One reusable chart, `charts/microservice`**, used by all three services. Each service has a values file: `deploy/orders.yaml`, `deploy/payments.yaml`, `deploy/notify.yaml`.
+- **A local kind cluster** (`deploy/local/`) running Postgres, Redis and LocalStack, with the 3 services installed with `helm install`.
+- **Tools:** kind 0.33.0 and Helm 4.3.2, checksums verified, installed in `~/.local/bin`. Kubernetes 1.37.0 (kind's default node image).
+
+**Chart** (templates: `deployment`, `service`, `serviceaccount`, `pdb`, `configmap`, `NOTES.txt`, plus `values.schema.json`):
+
+| Requirement | How |
+|---|---|
+| Probes | liveness `GET /healthz` (process only); readiness `GET /readyz` (dependencies) |
+| Requests and limits | orders and payments: 50m/128Mi requests, 500m/256Mi limits. notify: 25m/96Mi, 250m/192Mi. The init container gets the same |
+| Non-root | Pod: `runAsNonRoot`, UID/GID 10001, `RuntimeDefault` seccomp. Container: `allowPrivilegeEscalation: false`, read-only root filesystem (writable `/tmp` emptyDir), `drop: [ALL]`. `automountServiceAccountToken: false` |
+| Topology spread | `topology.kubernetes.io/zone`, then `kubernetes.io/hostname`; `maxSkew 1`, `ScheduleAnyway`; the selector is the release's selector labels |
+| PodDisruptionBudget | `maxUnavailable: 1` and `unhealthyPodEvictionPolicy: AlwaysAllow` (never blocks a drain); `minAvailable` is supported |
+| Service / ServiceAccount | ClusterIP 80 → `http` (8000); one SA per service, with `annotations` available for IRSA |
+| Config / secrets | `config:` → ConfigMap → `envFrom`; `secret.name` + `secret.env: {VAR: key}` → `secretKeyRef`. The chart never contains secret values |
+| Migrations | `migration.command` runs as an init container (orders-svc: `alembic upgrade head`) |
+| Other | `maxUnavailable: 0` rolling update; a config checksum annotation restarts pods when config changes |
+
+**kind setup** (`deploy/local/`):
+- **`kind-cluster.yaml`:** 1 control plane + 3 workers labelled `zone-a`, `zone-b`, `zone-c`.
+- **`infra.yaml`:**
+  - Postgres 16 StatefulSet with a 1 Gi PVC: non-root, read-only root filesystem, and an init SQL that creates the `payments` DB.
+  - Redis 7: non-root, read-only root filesystem.
+  - LocalStack 4.14.0: the same init script, via a ConfigMap; Ready only once the init script succeeds.
+- **`kind.yaml` overlay:** `image.tag: local`, the LocalStack endpoint, and its documented dummy credentials.
+- **`up.sh`** (idempotent; the re-run took 9 s): creates the cluster, loads the 3 images, builds the infra and app Secrets **from `.env`** (piped on stdin, so they never appear on a command line, on disk or in git), applies the infra, then runs `helm upgrade --install --wait` for each service.
+- **`down.sh`:** deletes the cluster.
+- **Compose:** I stopped the Compose stack (`docker compose stop`, containers and volume kept) to free memory. The machine has about 8 GB of RAM.
+
+**Checks: `charts/microservice/check.sh --server kind-eks-platform` → ALL CHECKS PASSED**
+1. `helm lint --strict`: 6/6 (each service, with and without the kind overlay). Linting the chart's bare defaults is *meant* to fail: the schema requires `image.repository`.
+2. `helm template` + `check_manifests.py`: 3/3 services. It asserts probes, resources on every container, non-root and locked-down security contexts, a zone spread selecting the pods, ≥ 2 replicas, the PDB and Service selectors, the ConfigMap `envFrom`, and that secret vars come **only** from `secretKeyRef` (never in the ConfigMap, no `user:pass@` URLs).
+3. **Negative tests: 10/10.** Rejected: missing image, both PDB fields, `secret.env` without a name, `runAsNonRoot: false`, privilege escalation, an unknown top-level key, a bad env var name, migration without a command, a probe path without `/`. Accepted: switching the PDB to `minAvailable`.
+   - **This found a chart bug:** `required` doesn't reject an empty list, so `migration.enabled` without a command rendered an init container with no command. It's now an explicit `fail`.
+4. Server-side dry run against kind: 5/5 objects valid for each service.
+
+**Verified on kind:**
+- **Pods:** all 6 app pods `1/1 Ready`. Each service's 2 replicas are in **different zones**: orders b+c, payments b+c, notify a+c. All 3 infra pods are Ready.
+- **Releases and probes:** the 3 Helm releases are `deployed`; the PDBs show `allowedDisruptions=1`; `/readyz` through each Service returns `ready` (orders: database + redis; payments: database + queue + event_bus; notify: redis + queue).
+- **Live security:** inside a pod, `uid=10001`, `touch /x` fails with *Read-only file system*, `CapEff: 0`, `NoNewPrivs: 1`.
+- **Migrations:** with 2 orders-svc replicas, one ran `0001 → 0002 → 0003`, and the other waited on the advisory lock, then found nothing to do.
+- **Order `8b0fdb1b`** (`POST` through `kubectl port-forward svc/orders-svc`): HTTP 201 **`PENDING`** → **`PAID`** at +3.0 s. Traced across pods:
+  - 08:39:08.928 orders-svc created the order plus its outbox row;
+  - 09.075 the relay published `OrderCreated`;
+  - 11.213 payments-svc `SUCCEEDED` 22.50 USD (2 s simulated delay);
+  - 11.242 `PaymentSucceeded` published;
+  - 11.250 notify-svc: "Order 8b0fdb1b… confirmed";
+  - 11.285 orders-svc `PENDING -> PAID`.
+- All 3 DLQs are empty.
+
+**Bugs found by running on Kubernetes:**
+1. **payments-svc startup race:**
+   - **Symptom:** on a fresh database, both replicas ran `create_all` at once. One crashed with `UniqueViolationError … pg_type_typname_nsp_index (payments)` and was restarted. Compose never showed this because it runs one replica.
+   - **Fix:** `create_schema` takes `pg_advisory_xact_lock(727002)` before `create_all` (Postgres only), plus a unit test, so payments-svc now has 18 tests.
+   - **Re-verified 5 times:** each time I dropped the schema and deleted both pods at once. Both containers started in the same second, 2/2 became Ready with **0 restarts**, and the logs had no `UniqueViolation`.
+2. **LocalStack ran its init script twice:**
+   - **Cause:** a ConfigMap *directory* mount also contains `..data/<file>`, and LocalStack picked up both.
+   - **Fix:** mount the one file with `subPath`. `/_localstack/init/ready` now lists 1 script, and the log shows 1 `done`.
+
+**Notes / next:**
+- **On EKS:** drop the kind overlay. Use ECR images, Pod Identity for AWS credentials (no `AWS_*` keys), and External Secrets for `*-svc-secrets`. Swap the infra for Aurora, ElastiCache, SQS and EventBridge.
+- **Argo CD:** an Application per service pointing at `charts/microservice` + `deploy/<svc>.yaml`.
+- **Topology spread:** use `whenUnsatisfiable: DoNotSchedule` for zones once the cluster has at least 3 AZs of capacity.
+- **The kind cluster is still running** (`deploy/local/down.sh` removes it). `docker compose start` brings the Compose stack back.

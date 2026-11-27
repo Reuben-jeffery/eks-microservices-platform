@@ -1,0 +1,28 @@
+{{- with .Values.podDisruptionBudget }}
+{{- if .enabled }}
+{{- if and (hasKey . "minAvailable") (hasKey . "maxUnavailable") }}
+{{- fail "podDisruptionBudget: set minAvailable or maxUnavailable, not both" }}
+{{- end }}
+{{- if not (or (hasKey . "minAvailable") (hasKey . "maxUnavailable")) }}
+{{- fail "podDisruptionBudget: set one of minAvailable or maxUnavailable" }}
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "microservice.fullname" $ }}
+  labels:
+    {{- include "microservice.labels" $ | nindent 4 }}
+spec:
+  {{- if hasKey . "minAvailable" }}
+  minAvailable: {{ .minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ .maxUnavailable }}
+  {{- end }}
+  # Evict pods that are not Ready even if that dips below the budget,
+  # so a crash-looping pod never blocks a node drain.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "microservice.selectorLabels" $ | nindent 6 }}
+{{- end }}
+{{- end }}

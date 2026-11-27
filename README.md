@@ -19,6 +19,7 @@ Everything runs locally with Docker Compose and LocalStack, with no AWS bill. Th
 4. [Reliability patterns](#reliability-patterns)
 5. [Infrastructure (Terraform)](#infrastructure-terraform)
 6. [Run it locally](#run-it-locally)
+   - [On Kubernetes (kind + Helm)](#on-kubernetes-kind--helm)
 7. [Tests](#tests)
 8. [Security and cost guardrails](#security-and-cost-guardrails)
 9. [Roadmap](#roadmap)
@@ -78,8 +79,15 @@ eks-microservices-platform/
 │   │   ├── tests/                     pytest suite (37 tests)
 │   │   ├── Dockerfile                 multi-stage build (tests run during the build)
 │   │   └── README.md                  service details
-│   ├── payments-svc/                payment simulator (17 tests)
+│   ├── payments-svc/                payment simulator (18 tests)
 │   └── notify-svc/                  customer notifications (21 tests)
+│
+├── charts/microservice/           ← ONE reusable Helm chart for all 3 services
+│                                    (Deployment, Service, ServiceAccount, PDB, ConfigMap)
+├── deploy/                        ← Kubernetes deployment config
+│   ├── orders.yaml, payments.yaml, notify.yaml   per-service Helm values
+│   └── local/                       kind cluster: config, infra (Postgres/Redis/LocalStack),
+│                                    overlay values, up.sh / down.sh
 │
 ├── terraform/                     ← AWS infrastructure
 │   ├── bootstrap/                   S3 bucket that stores Terraform state (run once)
@@ -221,6 +229,26 @@ docker compose down                      # stop everything, keep the database vo
 
 > Use `pause`, not `stop`, to simulate an outage. LocalStack keeps no state, so `stop` deletes all queues and rules. They are re-created on start, but events published in the meantime are lost.
 
+
+### On Kubernetes (kind + Helm)
+
+The same three images run on a local **kind** cluster, deployed with the shared Helm chart in [`charts/microservice`](charts/microservice/README.md):
+
+```bash
+docker compose build          # builds orders-svc:local, payments-svc:local, notify-svc:local
+deploy/local/up.sh            # cluster + infra + secrets + 3 helm releases (safe to re-run)
+kubectl -n apps get pods -o wide
+kubectl -n apps port-forward svc/orders-svc 8080:80   # then: curl http://127.0.0.1:8080/readyz
+deploy/local/down.sh          # delete the cluster
+```
+
+| What | How it's set up |
+|---|---|
+| Cluster | 1 control plane + 3 workers, labelled `zone-a`, `zone-b`, `zone-c`, so replicas spread like they would across AZs |
+| `infra` namespace | Postgres (StatefulSet), Redis, LocalStack 4.14.0 (SQS + EventBridge, created by the same init script as Compose) |
+| `apps` namespace | `orders-svc`, `payments-svc` and `notify-svc`, 2 replicas each, one Helm release per service |
+| Secrets | Built by `up.sh` from `.env` and passed on stdin; never printed and never in git. The chart only references them |
+
 ---
 
 ## Tests
@@ -230,8 +258,9 @@ Each service's tests run **inside its Docker build** (the `test` stage), so a fa
 | Service | Tests | Command |
 |---|---|---|
 | orders-svc | 37 | `docker build --target test services/orders-svc` |
-| payments-svc | 17 | `docker build --target test services/payments-svc` |
+| payments-svc | 18 | `docker build --target test services/payments-svc` |
 | notify-svc | 21 | `docker build --target test services/notify-svc` |
+| Helm chart | lint, render assertions, 10 negative tests | `charts/microservice/check.sh` |
 
 ---
 
@@ -251,7 +280,7 @@ Each service's tests run **inside its Docker build** (the `test` stage), so a fa
 
 ## Roadmap
 
-- Deploy the services to EKS with Helm and Argo CD (GitOps).
+- Deploy the services to EKS with the Helm chart and Argo CD (GitOps). The chart already runs on a local kind cluster.
 - Scale the consumers on queue depth (KEDA) and give them AWS access through EKS Pod Identity.
 - Move data to managed AWS services: Aurora (Postgres) and ElastiCache (Redis).
 - Observability: metrics, dashboards and alerts (for example, unpublished outbox rows and DLQ depth).

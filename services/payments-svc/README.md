@@ -50,11 +50,12 @@ What happens when things go wrong:
 docker build --target test -t payments-svc:test .
 ```
 
-17 tests use moto (SQS + EventBridge, including real rule → queue delivery) and SQLite. They cover:
+18 tests use moto (SQS + EventBridge, including real rule → queue delivery) and SQLite. They cover:
 - success and failure paths, and the configurable success rate
 - duplicate delivery: charged once, published once
 - publish failure: the message is kept, and the retry reuses the same `payment_id`
 - poison messages
 - readiness
+- schema creation takes a Postgres advisory lock, so replicas starting together don't race on `CREATE TABLE` (seen on kind with 2 replicas)
 
 The image follows the same multi-stage pattern as `orders-svc` (no test dependencies, no pip, UID 10001, HEALTHCHECK).
