@@ -1,12 +1,14 @@
-# Local stack: orders-svc + payments-svc, Postgres, Redis, LocalStack (SQS + EventBridge).
+# Local stack: orders-svc + payments-svc + notify-svc, Postgres, Redis, LocalStack (SQS + EventBridge).
 #   cp .env.example .env   # then set real passwords (.env is git-ignored)
 #   docker compose up -d --build
 #   curl http://127.0.0.1:8000/readyz   # orders-svc
 #   curl http://127.0.0.1:8001/readyz   # payments-svc
+#   curl http://127.0.0.1:8002/readyz   # notify-svc
 #
 # Event flow:
 #   orders-svc --(outbox_events, same tx as the order; relay)--OrderCreated--> orders-bus --> payments-q --> payments-svc
-#   payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --> notify-q, orders-status-q --> orders-svc
+#   payments-svc --PaymentSucceeded|PaymentFailed--> orders-bus --> orders-status-q --> orders-svc
+#                                                    --> notify-q --> notify-svc (one notification per event id)
 name: eks-platform-local
 
 # LocalStack accepts any credentials; these are its documented dummy values, not secrets.
@@ -86,6 +88,27 @@ services:
     depends_on:
       db-init:
         condition: service_completed_successfully
+      localstack:
+        condition: service_healthy
+
+  notify-svc:
+    <<: *app-hardening
+    build:
+      context: ./services/notify-svc
+      target: runtime
+    image: notify-svc:local
+    environment:
+      <<: *aws-local
+      # Own Redis logical DB (1) for the dedupe keys, apart from orders-svc's cache (0).
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/1
+      NOTIFY_QUEUE_NAME: notify-q
+      DEDUPE_TTL_SECONDS: ${NOTIFY_DEDUPE_TTL_SECONDS:-86400}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8002:8000" # localhost only
+    depends_on:
+      redis:
+        condition: service_healthy
       localstack:
         condition: service_healthy
 

@@ -529,14 +529,14 @@ Both use moto with real rule → SQS delivery. Two problems surfaced along the w
 
   `GET /orders/{id}` went `PENDING` (MISS, then HIT×3) → **`PAID`** (MISS) at about 2.3 s.
 - **Success rate:** a batch of 20 orders settled in 40 s with **19 PAID / 1 FAILED**. A 10k-draw RNG check gave 90.2%. The payments DB has 23 rows, all `event_published = true`.
-- **Fan-out:** `notify-q` received all 3 results. No consumer yet; it's ready for `notify-svc`.
+- **Fan-out:** `notify-q` received all 3 results. No consumer yet; it's ready for `notify-svc`. **Done in the `notify-svc` entry below.**
 - **Queues:** all other queues empty, with **0 messages in every DLQ**.
 - **Live idempotency:** replayed `OrderCreated` twice into `payments-q` for the PAID order. Logged "already processed (SUCCEEDED); duplicate delivery, nothing to do" both times, with the same `payment_id`, 1 payment row, both replays deleted, and the order still `PAID`.
 - **Errors:** 0 ERROR lines from the running app containers. Errors seen earlier (503, connection refused, `QueueDoesNotExist`) all came from a LocalStack restart during setup. The consumers retried with backoff and never crashed.
 
 **Notes / next:**
 - **Transactional outbox:** publishing happens after the commit but isn't atomic with it. The 2 orders created before this change are still `PENDING` because they were never published. **Done in the next entry: both are now `PAID`.**
-- `notify-svc` should consume `notify-q`.
+- `notify-svc` should consume `notify-q`. **Done: see the `notify-svc` entry below.**
 - Re-resolve the queue URL on `QueueDoesNotExist`. LocalStack keeps no state, so a restart re-creates the queues; with stable path URLs, the consumers recover through their retries.
 - Kubernetes: run the consumers with SQS-based KEDA scaling, and map IAM via Pod Identity.
 
@@ -617,3 +617,59 @@ Both use moto with real rule → SQS delivery. Two problems surfaced along the w
 - **LocalStack restart risk:** stopping it loses all AWS resources. To simulate an outage, use `docker compose pause`. After a LocalStack restart, replay any outbox rows published during the init window (between the restart and `/_localstack/init/ready` reporting completed).
 - **Outbox housekeeping:** purge or partition old published rows. The partial index keeps the relay's scan cheap regardless.
 - **Relay metrics:** unpublished count and oldest-unpublished age are good alerting signals.
+
+## 2026-11-27 — `notify-svc`: idempotent order notifications from `notify-q`
+
+**What:** a new service, `services/notify-svc`, consumes `notify-q` (`PaymentSucceeded` / `PaymentFailed`, fanned out by the `payment-result` rule) and sends **one notification per event**:
+
+| Event | Notification (log line) |
+|---|---|
+| `PaymentSucceeded` | `Order {id} confirmed` (INFO) |
+| `PaymentFailed` | `Order {id} payment failed` (WARNING, with `reason`) |
+
+It's built with FastAPI on Python 3.12 using the same multi-stage Dockerfile pattern (runtime image **195 MB**, UID 10001, no pip, `HEALTHCHECK`), with `/healthz` (process only) and `/readyz` (Redis `PING` + `GetQueueAttributes` on `notify-q`, 503 with per-check detail).
+
+**How:**
+- **Idempotent by EventBridge event `id`** (Redis, in compose DB 1, separate from the orders cache in DB 0):
+  1. `SET notify:v1:event:<id> processing NX EX <visibility timeout>`. If the key already says `done`, it's a duplicate: skip and delete. If it says `processing`, another replica has it: leave the message.
+  2. Send the notification. On failure, `DEL` the claim and keep the message.
+  3. `SET … done EX 86400` (24 h).
+  4. `DeleteMessage`, **only after handling**.
+- **Failure handling:**
+  - Redis down: nothing is sent and the message stays on the queue.
+  - Delete fails: the redelivery is deduped.
+  - Malformed messages are left for `notify-q-dlq`.
+- **Structured JSON logs:** one object per line on stdout. Fields passed with `extra=` (`order_id`, `event_id`, `detail_type`, `reason`, `message_id`, `receive_count`, `event`) become top-level keys. uvicorn runs with `--log-config app/log_config.json`, so its own startup and access lines are JSON as well. The first build printed 2 plain-text uvicorn lines before the lifespan ran; that's fixed.
+- **Compose:** `notify-svc` on `127.0.0.1:8002`, with the same hardening as the other services (read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`). `.env.example` gains `NOTIFY_DEDUPE_TTL_SECONDS`.
+
+**Tests: 21 passed** (moto SQS + fakeredis, in the Dockerfile `test` stage):
+- Both event types send one notification with the right text, level and `order_id`/`event_id` fields, and the message is deleted.
+- The key is `done` with a TTL of about 24 h.
+- **The same event delivered twice gives 1 notification**, and both messages are deleted.
+- **A redelivery after a failed delete is deduped.**
+- Two distinct events for the same order give 2 notifications (dedupe is per event, as specified).
+- If another worker holds the claim, the message stays on the queue.
+- Redis down gives no notification and keeps the message, then sends once Redis is back.
+- A send failure releases the claim, keeps the message, and the retry sends exactly once.
+- 4 kinds of poison message are left for the DLQ.
+- Probes return 200 and 503.
+- The JSON formatter is tested, as is the uvicorn log config with an idempotent `setup_logging`.
+- Settings fail at startup without `REDIS_URL`.
+
+**Verified on the running stack:**
+1. **Backlog:** on first start, `notify-q` held 7 undelivered results from the outbox run. All 7 were notified once each (7 sent, 7 distinct orders).
+2. **5 new orders POSTed** (all 201): `98d73540`, `8554ac7c`, `61e52a20`, `536e84d6` went **PAID**, and `6327bd3b` went **FAILED**. notify-svc logged **exactly 5 `notification_sent`**, one per order, between 07:24:48 and 07:24:56: 4 × "confirmed" and 1 × "payment failed". For example:
+   ```json
+   {"ts": "2026-11-27T07:24:54.800Z", "level": "WARNING", "logger": "notify-svc.notifications", "message": "Order 6327bd3b-4751-4fb4-b064-fc4734c29f74 payment failed", "event": "notification_sent", "order_id": "6327bd3b-4751-4fb4-b064-fc4734c29f74", "event_id": "7a8959f2-1d38-43bd-b3ad-3f364d07e8b6", "detail_type": "PaymentFailed", "reason": "card_declined (simulated)"}
+   ```
+3. **Deliberate redelivery:**
+   - I rebuilt the original EventBridge envelopes (same event `id`, with payment details from `payments-svc`'s `GET /payments/{order_id}`) and sent them back to `notify-q` with `awslocal sqs send-message`: **2 copies** of `98d73540`'s `PaymentSucceeded` event and **1 copy** of `6327bd3b`'s `PaymentFailed` event.
+   - Result: 3 × `duplicate_skipped` ("duplicate event … already notified"), **no new notifications**, and all 3 messages deleted.
+   - Per order: `98d73540` sent=1 / skipped=2, `6327bd3b` sent=1 / skipped=1, and the other three sent=1 / skipped=0.
+4. **Redis:** all 5 keys `notify:v1:event:<id>` = `done`, TTL about 86 360 s. `notify-q` and `notify-q-dlq` are empty. notify-svc logged **0 ERROR lines** and **0 non-JSON lines**.
+
+**Notes / next:**
+- **At-least-once gap:** a crash after sending but before `SET done` lets the claim expire, and the next delivery sends again. A real email or SMS channel should also pass the event id as the provider's idempotency key.
+- **Dedupe is per event, not per order:** this was the requirement. It holds because `payments-svc` publishes one result per order (`event_published` flag). If that publish were retried after a timeout, it would create a new event id and therefore a second notification. To rule that out, also key on `(order_id, detail-type)`.
+- **Next:** a real channel (SES), and metrics for `notification_sent`, `duplicate_skipped` and DLQ depth.
+- **No `jq` locally:** the README's `jq` one-liner needs it installed (`sudo apt install jq`).

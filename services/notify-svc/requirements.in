@@ -1,0 +1,8 @@
+# Runtime dependencies (compiled to requirements.txt with:
+#   uv pip compile --python-version 3.12 requirements.in -o requirements.txt)
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+pydantic-settings>=2.3
+redis>=5.0
+boto3>=1.34

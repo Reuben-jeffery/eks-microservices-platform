@@ -1,0 +1,12 @@
+[project]
+name = "notify-svc"
+version = "0.1.0"
+description = "Consumes PaymentSucceeded/PaymentFailed from notify-q and sends order notifications (idempotent by event id)"
+requires-python = ">=3.12,<3.13"
+# Dependencies are pinned in requirements.txt / requirements-dev.txt
+# (compiled from requirements*.in with `uv pip compile --python-version 3.12`).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]
