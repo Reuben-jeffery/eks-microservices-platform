@@ -100,6 +100,12 @@ jobs:
           push: false
           cache-from: type=gha,scope=${{ matrix.service }}
 
+      # Changes daily, so the Dockerfile's apt-get upgrade layer is rebuilt.
+      - name: Date for security updates
+        id: today
+        if: steps.target.outputs.push == 'true'
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push runtime image
         if: steps.target.outputs.push == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -107,6 +113,7 @@ jobs:
           context: services/${{ matrix.service }}
           target: runtime
           push: true
+          build-args: SECURITY_UPDATES_DATE=${{ steps.today.outputs.date }}
           tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.service }}:${{ steps.target.outputs.tag }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}

@@ -914,9 +914,15 @@ Scripts for rebuilding and tearing down the environment. **Nothing has been appl
   - **libzstd1 `1.5.7+dfsg-1`**, CVE-2026-124851 (HIGH), fixed in `1.5.7+dfsg-1+deb13u1`. It's in the Debian 13.8 base layer of `python:3.12-slim`.
   - Python dependencies: no fixable HIGH/CRITICAL findings.
   - Docker Hub's current `python:3.12-slim` (amd64 image built 2026-11-24) is the same image as the local one, so CI would fail the same way until the base image is rebuilt or the Dockerfiles pick up Debian's security updates.
+- **Fix:** each Dockerfile's `runtime` stage now runs `apt-get update && apt-get upgrade -y`, then clears the package lists. The text is identical in all three, so they share one cached layer.
+  - `ARG SECURITY_UPDATES_DATE` is set to today's UTC date by `ci.yml` (image-scan) and `release.yml`, so the GHA build cache can't keep serving an old, unpatched apt layer. Locally it's empty and cached as usual.
+- **Re-scan after the fix** (Trivy DB from 2026-11-29 19:07 UTC, same flags): **gate passes for all 3 images, 0 fixable HIGH/CRITICAL**.
+  - `libzstd1` is `1.5.7+dfsg-1+deb13u1` in every image; the upgrade also updated `login.defs` and `passwd`.
+  - Smoke test: each image imports `app.main` and runs as UID 10001. Sizes: orders 242 MB, payments 232 MB, notify 199 MB.
+  - `actionlint` clean after the workflow changes.
 
 **Notes / next:**
-- **Fix before the first push:** the libzstd1 finding turns the `image-scan` jobs red. Either apply Debian security updates in the Dockerfiles' `runtime` stage, or wait for an upstream `python:3.12-slim` rebuild.
+- **Cost of the apt upgrade layer:** builds are a little less reproducible (package versions depend on the build day) and take about 20 s longer. In return, Debian fixes ship without waiting for Docker Hub.
 - **Apply the bootstrap plan** (free IAM only), then set the 5 repo secrets with `gh secret set` (see README "CI/CD"). Until then the two AWS workflows skip with a notice.
 - **First real ECR push** happens in the AWS deploy session, when `envs/dev` is applied and the repos exist.
 - **`ReadOnlyAccess` is broad** (it can read any S3 object in the account, for example). It's fine for a single-purpose dev account; a narrower custom policy is possible later.

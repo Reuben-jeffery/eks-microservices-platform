@@ -43,6 +43,17 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PORT=8000
 
+# Debian security updates on top of the base image, so a fix ships before the
+# upstream python image is rebuilt (e.g. libzstd1 CVE-2026-124851, 2026-11).
+# CI passes SECURITY_UPDATES_DATE=<today> so the build cache can't keep serving
+# an old, unpatched layer; locally it's empty and the layer is cached as usual.
+ARG SECURITY_UPDATES_DATE=
+RUN echo "security updates: ${SECURITY_UPDATES_DATE:-local}" \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
 # Fixed, unprivileged UID/GID (matches Kubernetes runAsUser / runAsNonRoot).
 RUN groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
