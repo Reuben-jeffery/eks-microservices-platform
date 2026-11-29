@@ -1,0 +1,116 @@
+# Read-only `terraform plan` against the real AWS account (GitHub OIDC, no keys).
+#
+# The repository is public, so the full plan is never printed: it contains the
+# account ID, IPs and ARNs. The job prints and summarises only the action and
+# address of each changed resource. Secrets referenced below (account ID,
+# admin CIDRs, state bucket) are also masked by the runner if they appear in an
+# error message.
+name: terraform-plan
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform-plan.yml"
+  schedule:
+    - cron: "17 6 * * 1" # Mondays: drift check
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-plan
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: 1.17.2
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          ROLE: ${{ secrets.AWS_TF_PLAN_ROLE_ARN }}
+          BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          CIDRS: ${{ secrets.TF_ADMIN_CIDRS }}
+        run: |
+          if [[ -n "$ROLE" && -n "$BUCKET" && -n "$CIDRS" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::AWS_TF_PLAN_ROLE_ARN / TF_STATE_BUCKET / TF_ADMIN_CIDRS not set; skipping the plan"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  plan:
+    name: plan (${{ matrix.dir }})
+    needs: gate
+    if: needs.gate.outputs.configured == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for sts:AssumeRoleWithWebIdentity
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [terraform/envs/dev, terraform/bootstrap]
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }} # registered for masking
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      TF_VAR_admin_cidrs: ${{ secrets.TF_ADMIN_CIDRS }} # HCL list, e.g. ["198.51.100.7/32"]
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false # the wrapper echoes stdout into the log
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_TF_PLAN_ROLE_ARN }}
+          role-session-name: gha-tf-plan-${{ github.run_id }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - name: init
+        run: |
+          printf 'bucket = "%s"\n' "$TF_STATE_BUCKET" > backend.hcl
+          terraform init -backend-config=backend.hcl -no-color > "$RUNNER_TEMP/init.log" 2>&1 \
+            || { cat "$RUNNER_TEMP/init.log"; exit 1; }
+
+      # -lock=false: the role can't write the lock file (or anything else).
+      # -detailed-exitcode: 0 = no changes, 2 = changes, 1 = error.
+      - name: plan (output suppressed)
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock=false -detailed-exitcode -no-color -out=tfplan > "$RUNNER_TEMP/plan.log" 2>&1
+          code=$?
+          set -e
+          if [[ $code -eq 1 ]]; then
+            # Errors only; values that match a secret are masked by the runner.
+            grep -E -A8 '^(Error|│ Error)' "$RUNNER_TEMP/plan.log" || tail -n 30 "$RUNNER_TEMP/plan.log"
+            exit 1
+          fi
+          echo "changes=$([[ $code -eq 2 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: summary (actions + addresses only)
+        env:
+          LABEL: ${{ matrix.dir }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/.github/scripts/plan_summary.py" "$LABEL" "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove plan files
+        if: always()
+        run: rm -f tfplan backend.hcl

@@ -1,5 +1,7 @@
 # EKS Microservices Platform
 
+[![ci](https://github.com/Reuben-jeffery/eks-microservices-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Reuben-jeffery/eks-microservices-platform/actions/workflows/ci.yml)
+
 A portfolio project with two parts:
 
 - **An event-driven order system:** three small Python services that talk through AWS messaging.
@@ -21,8 +23,9 @@ Everything runs locally with Docker Compose and LocalStack, with no AWS bill. Th
 6. [Run it locally](#run-it-locally)
    - [On Kubernetes (kind + Helm)](#on-kubernetes-kind--helm)
 7. [Tests](#tests)
-8. [Security and cost guardrails](#security-and-cost-guardrails)
-9. [Roadmap](#roadmap)
+8. [CI/CD (GitHub Actions)](#cicd-github-actions)
+9. [Security and cost guardrails](#security-and-cost-guardrails)
+10. [Roadmap](#roadmap)
 
 ---
 
@@ -90,13 +93,14 @@ eks-microservices-platform/
 │                                    overlay values, up.sh / down.sh
 │
 ├── terraform/                     ← AWS infrastructure
-│   ├── bootstrap/                   S3 bucket that stores Terraform state (run once)
+│   ├── bootstrap/                   S3 state bucket + GitHub OIDC roles for CI (long-lived)
 │   ├── modules/
 │   │   ├── vpc/                       network: 3 AZs, public/private/database subnets
 │   │   └── eks/                       Kubernetes cluster + system node group
 │   └── envs/dev/                    the dev environment: wires the modules together,
 │                                    plus Karpenter (karpenter.tf)
 │
+├── .github/workflows/             ← CI (tests, scans, checks), ECR release, terraform plan
 ├── scripts/up.sh, down.sh         ← rebuild / tear down the AWS environment (two-step EKS apply)
 ├── localstack/init/ready.d/       ← creates the bus, queues, DLQs and rules locally
 ├── tests/karpenter/inflate.yaml   ← load test that makes Karpenter add nodes
@@ -272,9 +276,44 @@ Each service's tests run **inside its Docker build** (the `test` stage), so a fa
 
 ---
 
+## CI/CD (GitHub Actions)
+
+| Workflow | Runs on | What it does | AWS access |
+|---|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | every push and pull request | The 3 test suites (Dockerfile `test` stages). Trivy scan of each runtime image, failing on fixable HIGH/CRITICAL and uploading results to code scanning. Helm `check.sh`. `terraform fmt`/`validate` for both stacks. gitleaks over the full history. shellcheck and actionlint | none |
+| [`release.yml`](.github/workflows/release.yml) | push to `main` touching `services/**`, manual | Tests again, then builds each runtime image and pushes `sha-<commit>` to ECR (immutable tags). Skips with a notice when the ECR repos don't exist (stack down) | role `gha-ecr-push` |
+| [`terraform-plan.yml`](.github/workflows/terraform-plan.yml) | push to `main` touching `terraform/**`, Mondays, manual | Read-only `terraform plan` of `envs/dev` and `bootstrap`. Prints only the action and address of each change, as a job summary | role `gha-terraform-plan` |
+
+**No AWS keys in GitHub.** Each job that needs AWS gets a short-lived OIDC token from GitHub and swaps it for temporary credentials (1 hour at most). The roles live in [`terraform/bootstrap/github_oidc.tf`](terraform/bootstrap/github_oidc.tf):
+- Both trust only this repository's `main` branch (exact `sub` match), so pull requests, forks and other branches can't assume them.
+- `gha-ecr-push` can push only to the three service repositories.
+- `gha-terraform-plan` has `ReadOnlyAccess`, plus read on the Terraform-generated Redis secret (needed to refresh it). An explicit deny stops it from writing the state bucket. Plans run with `-lock=false`.
+
+**Nothing account-specific in logs.** The repo is public, so:
+- The full plan is never printed (it contains ARNs and IPs).
+- The account ID, admin CIDRs and state bucket are repo secrets, which GitHub masks wherever they appear in a log.
+
+**Repository secrets** (Settings → Secrets and variables → Actions). Without them, the two AWS workflows skip with a notice:
+
+| Secret | Value |
+|---|---|
+| `AWS_ACCOUNT_ID` | 12-digit account ID (used for the ECR host, and masked) |
+| `AWS_ECR_PUSH_ROLE_ARN` | `terraform -chdir=terraform/bootstrap output -raw github_ecr_push_role_arn` |
+| `AWS_TF_PLAN_ROLE_ARN` | `terraform -chdir=terraform/bootstrap output -raw github_terraform_plan_role_arn` |
+| `TF_STATE_BUCKET` | the bucket name from `backend.hcl` |
+| `TF_ADMIN_CIDRS` | HCL list, as in `terraform.tfvars`, e.g. `["198.51.100.7/32"]` |
+
+**Supply chain:**
+- Every action is pinned to a full commit SHA.
+- Tools (Trivy, Helm, gitleaks, actionlint) are downloaded from their releases and checked against a SHA-256.
+- Tokens are read-only by default, with write scopes only on the jobs that need them.
+- [Dependabot](.github/dependabot.yml) opens weekly grouped updates for actions, pip, Docker base images and Terraform providers.
+
+---
+
 ## Security and cost guardrails
 
-- **No secrets in git:** passwords live in `.env`; the state-bucket name and admin IP live in `backend.hcl` and `terraform.tfvars`. All of these are git-ignored. History is scanned with **gitleaks** before every push.
+- **No secrets in git:** passwords live in `.env`; the state-bucket name and admin IP live in `backend.hcl` and `terraform.tfvars`. All of these are git-ignored. History is scanned with **gitleaks** before every push, and again in CI on every push.
 - **Hardened containers:**
   - Run as a non-root user (UID 10001).
   - Read-only filesystem, all Linux capabilities dropped, `no-new-privileges`.

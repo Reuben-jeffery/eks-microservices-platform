@@ -1,0 +1,118 @@
+# Build the service images on main and push them to ECR (GitHub OIDC, no keys).
+#
+# Skips with a notice, instead of failing, when the AWS secrets aren't set or
+# the ECR repositories don't exist (the normal state after scripts/down.sh).
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false # never interrupt a push half-way
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          ROLE: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
+          ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          if [[ -n "$ROLE" && -n "$ACCOUNT" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::AWS_ECR_PUSH_ROLE_ARN / AWS_ACCOUNT_ID not set; skipping the ECR push"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  push:
+    name: push (${{ matrix.service }})
+    needs: gate
+    if: needs.gate.outputs.configured == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for sts:AssumeRoleWithWebIdentity
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [orders-svc, payments-svc, notify-svc]
+    env:
+      # Referencing the secret registers it with the runner, which then masks
+      # the account ID wherever it appears in the log (e.g. the registry host).
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      SERVICE: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
+          role-session-name: gha-release-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Repository exists? / tag already pushed?
+        id: target
+        run: |
+          tag="sha-${GITHUB_SHA::12}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if ! aws ecr describe-repositories --repository-names "$SERVICE" >/dev/null 2>&1; then
+            echo "::notice::ECR repository $SERVICE not present (dev stack not applied); skipping"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          elif aws ecr describe-images --repository-name "$SERVICE" --image-ids imageTag="$tag" >/dev/null 2>&1; then
+            echo "::notice::$SERVICE:$tag already in ECR (tags are immutable); skipping"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.target.outputs.push == 'true'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - if: steps.target.outputs.push == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The test stage runs first, so a failing test never ships an image.
+      - name: Tests
+        if: steps.target.outputs.push == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: services/${{ matrix.service }}
+          target: test
+          push: false
+          cache-from: type=gha,scope=${{ matrix.service }}
+
+      - name: Build and push runtime image
+        if: steps.target.outputs.push == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: services/${{ matrix.service }}
+          target: runtime
+          push: true
+          tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ matrix.service }}:${{ steps.target.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Summary
+        if: steps.target.outputs.push == 'true'
+        run: echo "- \`$SERVICE:${{ steps.target.outputs.tag }}\` pushed" >> "$GITHUB_STEP_SUMMARY"

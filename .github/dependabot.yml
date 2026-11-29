@@ -1,0 +1,22 @@
+# Weekly update PRs. CI (ci.yml) runs the tests and image scans on each one.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+
+  - package-ecosystem: pip
+    directories: [/services/orders-svc, /services/payments-svc, /services/notify-svc]
+    schedule: { interval: weekly }
+    groups:
+      python: { patterns: ["*"] }
+
+  - package-ecosystem: docker
+    directories: [/services/orders-svc, /services/payments-svc, /services/notify-svc]
+    schedule: { interval: weekly }
+
+  - package-ecosystem: terraform
+    directories: [/terraform/envs/dev, /terraform/bootstrap]
+    schedule: { interval: weekly }

@@ -873,3 +873,50 @@ Scripts for rebuilding and tearing down the environment. **Nothing has been appl
 - **Deploy to EKS:** push images to ECR and add EKS values. ECR image URLs and the secret ARNs contain the account ID, so they need an untracked values file or `--set`. Values to set: `DB_SSL_MODE=require`, `DATABASE_SECRET_ARN`, `REDIS_TLS=true`, `REDIS_AUTH_SECRET_ARN`, and for payments `dbBootstrap.env BOOTSTRAP_ADMIN_SECRET_ARN`.
 - **Database users:** orders-svc and payments-svc's bootstrap use the RDS master user. Per-service database users for orders are next.
 - **Token in state:** the Redis AUTH token is in Terraform state, which is in the encrypted, versioned, private state bucket. Rotate it with `terraform apply -replace=random_password.redis_auth`; `ROTATE` keeps the old token valid in the meantime.
+
+## 2026-11-28 — CI/CD with GitHub Actions (OIDC, no AWS keys)
+
+**What:** three workflows plus Dependabot, and the GitHub OIDC provider and two roles in `terraform/bootstrap`.
+- `ci.yml` runs on every push and PR: tests, image scans, chart checks, Terraform static checks, gitleaks, shellcheck and actionlint.
+- `release.yml` pushes images to ECR from `main`.
+- `terraform-plan.yml` runs a read-only plan from `main` and on a weekly schedule.
+
+**How:**
+- **`ci.yml`** has no AWS access and a read-only token:
+  - `test`: matrix over the 3 services, `docker build --target test`, with the same suites as locally and a buildx GHA cache per service.
+  - `image-scan`: builds `runtime`, scans it with Trivy (`--ignore-unfixed`, HIGH/CRITICAL) and uploads SARIF to code scanning (skipped on fork PRs). A second Trivy pass with `--exit-code 1` is the gate.
+  - `chart`: `charts/microservice/check.sh` with a pinned Helm 4.3.2 and PyYAML in a venv.
+  - `terraform-static`: `fmt -check`, `init -backend=false`, `validate` for `envs/dev` and `bootstrap`.
+  - `gitleaks`: full history (`fetch-depth: 0`). `lint`: shellcheck and actionlint.
+- **`release.yml`**:
+  - Assumes `gha-ecr-push`, re-runs the test stage, then pushes `sha-<12 chars>`.
+  - It skips with a notice when the secrets aren't set, when the ECR repo doesn't exist (stack down), or when the tag is already there (tags are IMMUTABLE).
+- **`terraform-plan.yml`**:
+  - Assumes `gha-terraform-plan`, writes `backend.hcl` from a secret, runs `plan -lock=false -detailed-exitcode`.
+  - Plan output goes to a file that is never printed. Only `.github/scripts/plan_summary.py` output (action + address) reaches the log and the job summary. On error, only the `Error` blocks are printed.
+- **`terraform/bootstrap/github_oidc.tf`**:
+  - The OIDC provider has no thumbprint (AWS validates GitHub's certificate itself).
+  - The trust is `aud = sts.amazonaws.com` and an exact `sub = repo:<repo>:ref:refs/heads/main`.
+  - `gha-ecr-push`: `GetAuthorizationToken` plus push/describe actions on the 3 repository ARNs only.
+  - `gha-terraform-plan`: `ReadOnlyAccess`, `GetSecretValue` on `eks-platform-dev/redis-auth-*` (the refresh of `aws_secretsmanager_secret_version` needs it), and an explicit Deny on writes to the state bucket.
+- **Masking:** the account ID, admin CIDRs and state bucket are repo secrets referenced in each AWS job's `env`, so the runner masks them in every log line. `configure-aws-credentials` also has `mask-aws-account-id: true`.
+- **Supply chain:**
+  - Actions are pinned to commit SHAs (checkout v7.0.1, buildx v4.4.1, build-push v7.4.0, configure-aws-credentials v6.3.1, ecr-login v2.2.0, setup-terraform v4.0.1, codeql upload-sarif v4.39.5).
+  - Trivy 0.76.2, Helm 4.3.2, gitleaks 8.30.1 and actionlint 1.7.12 are release binaries with SHA-256 checks. There's no Trivy wrapper action.
+  - Dependabot: weekly grouped updates for actions, pip, docker and terraform.
+
+**Verified:**
+- `actionlint` 1.7.12 clean, `shellcheck` 0.11.0 clean, `terraform fmt`/`validate` clean.
+- `gitleaks git --redact` over the full history: no leaks.
+- **Bootstrap plan:** 6 to add (OIDC provider, 2 roles, 2 inline policies, 1 attachment), 0 to change, 0 to destroy. No existing GitHub OIDC provider in the account.
+- **Plan summary script** on a fresh `envs/dev` plan: `38 to create`, 38 rows, 0 matches for 12-digit numbers or IPv4 addresses.
+- **Trivy 0.76.2 locally** (the same flags as CI, on freshly built `runtime` images): **the gate fails for all 3 images** because of one finding.
+  - **libzstd1 `1.5.7+dfsg-1`**, CVE-2026-124851 (HIGH), fixed in `1.5.7+dfsg-1+deb13u1`. It's in the Debian 13.8 base layer of `python:3.12-slim`.
+  - Python dependencies: no fixable HIGH/CRITICAL findings.
+  - Docker Hub's current `python:3.12-slim` (amd64 image built 2026-11-24) is the same image as the local one, so CI would fail the same way until the base image is rebuilt or the Dockerfiles pick up Debian's security updates.
+
+**Notes / next:**
+- **Fix before the first push:** the libzstd1 finding turns the `image-scan` jobs red. Either apply Debian security updates in the Dockerfiles' `runtime` stage, or wait for an upstream `python:3.12-slim` rebuild.
+- **Apply the bootstrap plan** (free IAM only), then set the 5 repo secrets with `gh secret set` (see README "CI/CD"). Until then the two AWS workflows skip with a notice.
+- **First real ECR push** happens in the AWS deploy session, when `envs/dev` is applied and the repos exist.
+- **`ReadOnlyAccess` is broad** (it can read any S3 object in the account, for example). It's fine for a single-purpose dev account; a narrower custom policy is possible later.
