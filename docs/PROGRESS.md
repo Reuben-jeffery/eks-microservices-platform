@@ -923,6 +923,28 @@ Scripts for rebuilding and tearing down the environment. **Nothing has been appl
 
 **Notes / next:**
 - **Cost of the apt upgrade layer:** builds are a little less reproducible (package versions depend on the build day) and take about 20 s longer. In return, Debian fixes ship without waiting for Docker Hub.
-- **Apply the bootstrap plan** (free IAM only), then set the 5 repo secrets with `gh secret set` (see README "CI/CD"). Until then the two AWS workflows skip with a notice.
+- **Apply the bootstrap plan** (free IAM only), then set the 5 repo secrets with `gh secret set` (see README "CI/CD"). Until then the two AWS workflows skip with a notice. *(Done, then torn down with the account: see 2026-12-10.)*
 - **First real ECR push** happens in the AWS deploy session, when `envs/dev` is applied and the repos exist.
 - **`ReadOnlyAccess` is broad** (it can read any S3 object in the account, for example). It's fine for a single-purpose dev account; a narrower custom policy is possible later.
+
+## 2026-12-10 — Bootstrap applied, then the old AWS account torn down
+
+**What:** the CI/CD bootstrap (GitHub OIDC provider and the two roles) was applied and the 5 repo secrets were set. The AWS credits were about to expire, so everything this project created in that account was then destroyed. The project continues in a new AWS account.
+
+**How:**
+- **Bootstrap apply:** `terraform apply` of the reviewed plan in `terraform/bootstrap` (6 added). The 5 secrets were piped straight into `gh secret set`, so no value was printed.
+- **Teardown (2026-12-09):**
+  - `terraform destroy` in `envs/dev` (29 resources: VPC, subnets, endpoints, KMS key and the rest of the dev stack).
+  - `terraform destroy` of the OIDC provider and roles in `bootstrap` (6 resources).
+  - The versioned state bucket was emptied (all object versions and delete markers) and deleted.
+  - An unrelated, empty console-created VPC was deleted too.
+
+**Verified:**
+- `gh secret list` showed all 5 secrets before the teardown.
+- An AWS CLI inventory over all 17 enabled regions (EC2, EBS, EIPs, NAT gateways, load balancers, EKS, RDS, ElastiCache, ECR, S3, Secrets Manager, CloudWatch Logs and more) came back empty for billable resources.
+- What's left is free: the admin IAM user, the `monthly-cost-guard` budget, AWS-managed KMS keys, and the project's customer-managed KMS key in its pending-deletion window.
+
+**Notes / next:**
+- **The 5 GitHub secrets are stale:** they point at the deleted account and roles. Until they're replaced, `release.yml` and `terraform-plan.yml` fail at `configure-aws-credentials`; `ci.yml` needs no AWS and is unaffected.
+- **New account setup:** create the state bucket via `terraform/bootstrap` (new bucket name in `backend.hcl`), apply the OIDC roles, then re-set the 5 secrets.
+- **Not pushed yet:** the CI/CD commits are still local. Pushing workflow files needs the `workflow` scope on the GitHub CLI token (`gh auth refresh -h github.com -s workflow`).
