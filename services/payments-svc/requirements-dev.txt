@@ -4,11 +4,11 @@ anyio==4.16.0
     # via
     #   -c requirements.txt
     #   httpx2
-boto3==1.44.12
+boto3==1.44.19
     # via
     #   -c requirements.txt
     #   moto
-botocore==1.44.12
+botocore==1.44.22
     # via
     #   -c requirements.txt
     #   boto3
@@ -26,9 +26,9 @@ h11==0.16.0
     # via
     #   -c requirements.txt
     #   httpcore2
-httpcore2==2.16.2
+httpcore2==2.18.0
     # via httpx2
-httpx2==2.16.2
+httpx2==2.18.0
     # via -r requirements-dev.in
 idna==3.20
     # via
@@ -47,7 +47,7 @@ jsonpath-ng==1.16.0
     # via moto
 markupsafe==3.0.4
     # via werkzeug
-moto==5.2.6
+moto[events,sqs]==5.2.7
     # via -r requirements-dev.in
 packaging==26.4
     # via pytest
